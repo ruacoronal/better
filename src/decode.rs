@@ -43,6 +43,10 @@ impl Req {
     pub fn full(p: &Path) -> Req {
         Req { path: p.into(), max: None, page: u32::MAX, develop: false, layer: None, svg_px: 0 }
     }
+    /// Görüntüleyicide ilk açılış: belgeler birinci sayfadan başlar.
+    pub fn open(p: &Path) -> Req {
+        Req { page: if kind_of(p) == Kind::Pdf { 0 } else { u32::MAX }, ..Req::full(p) }
+    }
 }
 #[derive(Default, Clone)]
 pub struct Info {
@@ -117,7 +121,7 @@ pub fn fit((w, h): (u32, u32), (mw, mh): (u32, u32)) -> (u32, u32) {
     (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1))
 }
 
-fn wic_frame(frame: &IWICBitmapFrameDecode, max: Option<(u32, u32)>, orient: u8, facts: &mut Vec<(String, String)>) -> Res<(Pix, (u32, u32))> {
+pub fn wic_frame(frame: &IWICBitmapFrameDecode, max: Option<(u32, u32)>, orient: u8, facts: &mut Vec<(String, String)>) -> Res<(Pix, (u32, u32))> {
     unsafe {
         let f = wic();
         let (mut w, mut h) = (0, 0);
@@ -369,6 +373,9 @@ pub fn from_memory(bytes: &[u8], size: u32) -> Res<Pix> {
     Ok(shrink(&p, w.max(1), h.max(1)))
 }
 pub fn decode(rq: &Req) -> Res<Out> {
+    if kind_of(&rq.path) == Kind::Pdf {
+        return crate::pdf::decode(rq);
+    }
     let bytes = read_file(&rq.path)?;
     if bytes.is_empty() {
         return Err("Dosya boş".into());
@@ -979,7 +986,7 @@ pub fn thumb(path: &Path, size: u32) -> Res<Pix> {
     use windows::Win32::UI::Shell::*;
     let k = kind_of(path);
     let _ = wic(); // COM bu iş parçacığında açık olsun
-    let own = matches!(k, Kind::Svg | Kind::Psd | Kind::Hdr | Kind::Jxl | Kind::Ico);
+    let own = matches!(k, Kind::Svg | Kind::Psd | Kind::Hdr | Kind::Jxl | Kind::Ico | Kind::Pdf);
     let shell = || -> windows::core::Result<Pix> {
         unsafe {
             let f: IShellItemImageFactory = SHCreateItemFromParsingName(pcw(&wpath(path)), None)?;

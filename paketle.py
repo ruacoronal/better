@@ -2,7 +2,7 @@
 
     python paketle.py <libmpv-2.dll yolu> [LGPL metni yolu]
 
-Çıktı: dagitim/Better/, dagitim/Better-1.1.0-x64.zip ve dagitim/Better-Kurulum-1.1.0.exe
+Çıktı: dagitim/Better/, dagitim/Better-1.2.0-x64.zip ve dagitim/Better-Kurulum-1.2.0.exe
 """
 import ctypes as C, json, os, shutil, struct, subprocess, sys, zipfile, zlib
 from pathlib import Path
@@ -33,7 +33,7 @@ def dugum(ad, deger=b"", metin=False, ic=()):
 def surum_bilgisi():
     a, b, c, d = SURUM
     sabit = struct.pack("<13I", 0xFEEF04BD, 0x10000, a << 16 | b, c << 16 | d, a << 16 | b, c << 16 | d, 0x3F, 0, 0x40004, 1, 0, 0, 0)
-    alan = {"CompanyName": "Better", "FileDescription": "Better", "FileVersion": "1.1.0", "InternalName": "Better", "OriginalFilename": "Better.exe", "ProductName": "Better", "ProductVersion": "1.1.0"}
+    alan = {"CompanyName": "Better", "FileDescription": "Better", "FileVersion": "1.2.0", "InternalName": "Better", "OriginalFilename": "Better.exe", "ProductName": "Better", "ProductVersion": "1.2.0"}
     s = [dugum(k, (v + "\0").encode("utf-16le"), True) for k, v in alan.items()]
     return dugum("VS_VERSION_INFO", sabit, ic=[
         dugum("StringFileInfo", ic=[dugum("041f04b0", ic=s)]),
@@ -151,11 +151,11 @@ def main():
         not_ += "\n" + Path(sys.argv[2]).read_text("utf-8", "replace")
     (d / "lisanslar/mpv-FFmpeg.txt").write_text(not_, "utf-8")
 
-    z = KOK / "dagitim/Better-1.1.0-x64.zip"
+    z = KOK / "dagitim/Better-1.2.0-x64.zip"
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
         for p in sorted(d.rglob("*")):
             f.write(p, p.relative_to(d.parent))
-    ku = KOK / "dagitim/Better-Kurulum-1.1.0.exe"
+    ku = KOK / "dagitim/Better-Kurulum-1.2.0.exe"
     kurulum(d, ku)
     print(f"kurulum {ku.stat().st_size / 2**20:.1f} MB")
     print(f"{n} kütüphane lisansı, paket {z.stat().st_size / 2**20:.1f} MB")

@@ -46,7 +46,7 @@ impl App {
             }
             1 => {
                 let l = &self.home.lib;
-                let n = if self.home.scanning { "Klasörler taranıyor…".to_string() } else { format!("{} fotoğraf, {} video, {} müzik", l.photos.len(), l.videos.len(), l.music.len()) };
+                let n = if self.home.scanning { "Klasörler taranıyor…".to_string() } else { format!("{} fotoğraf, {} video, {} müzik, {} belge", l.photos.len(), l.videos.len(), l.music.len(), l.docs.len()) };
                 y = self.p_note(x, y, w, &n);
                 let (t, d) = (self.g.theme.text, self.g.theme.dim);
                 let own = self.store.dirs.clone();

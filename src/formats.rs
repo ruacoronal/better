@@ -16,6 +16,7 @@ pub enum Kind {
     Svg,
     Psd,
     Hdr,
+    Pdf,
     Other,
     Video,
     Audio,
@@ -28,6 +29,10 @@ impl Kind {
     }
     pub fn is_media(self) -> bool {
         matches!(self, Kind::Video | Kind::Audio)
+    }
+    /// Yakınlaştırınca yeniden çizilen türler.
+    pub fn vector(self) -> bool {
+        matches!(self, Kind::Svg | Kind::Pdf)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -43,6 +48,7 @@ impl Kind {
             Kind::Svg => "SVG",
             Kind::Psd => "Photoshop",
             Kind::Hdr => "HDR",
+            Kind::Pdf => "PDF",
             Kind::Other => "Görüntü",
             Kind::Video => "Video",
             Kind::Audio => "Ses",
@@ -64,6 +70,7 @@ pub const IMAGES: &[(Kind, &[&str])] = &[
     (Kind::Svg, &["svg", "svgz"]),
     (Kind::Psd, &["psd", "psb"]),
     (Kind::Hdr, &["exr", "hdr", "rgbe"]),
+    (Kind::Pdf, &["pdf", "ai"]),
     (
         Kind::Raw,
         &[

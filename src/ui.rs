@@ -39,6 +39,10 @@ fn sep() -> MI {
 const T: Ts = Ts::new(13.0, 400);
 const TS: Ts = Ts::new(12.0, 400);
 const TB: Ts = Ts::new(13.0, 600);
+/// Belge sayfasının küçük resim anahtarı.
+fn page_key(p: &std::path::Path, n: u32) -> String {
+    format!("?{n}?{}", p.to_string_lossy())
+}
 pub type Btn = (String, Act, bool);
 pub fn b(l: impl Into<String>, a: Act) -> Btn {
     (l.into(), a, false)
@@ -264,12 +268,12 @@ impl App {
             let cm = (!self.adj.is_zero()).then(|| self.adj.matrix());
             let nat = self.cur().unwrap().info.nat.0 as f32;
             // Yeterince yaklaşınca pikseller net kareler olarak görünür.
-            let sharp = self.v.z >= 3.0 && self.kind() != Kind::Svg && tw >= nat * 0.99;
+            let sharp = self.v.z >= 3.0 && !self.kind().vector() && tw >= nat * 0.99;
             self.g.draw_img(self.shown_img().unwrap(), m, 1.0, sharp, cm.as_ref());
             if self.v.z >= 14.0 && sharp {
                 self.pixel_grid(a, k);
             }
-        } else if let Some(Thumb::Ok(i, _)) = self.item().and_then(|i| self.thumbs.get(&*i.path.to_string_lossy())) {
+        } else if let Some(Thumb::Ok(i, _)) = self.item().and_then(|i| self.thumbs.get(&if self.doc() { page_key(&i.path, self.page) } else { i.path.to_string_lossy().into_owned() })) {
             // Asıl görüntü gelene kadar küçük resmi büyüterek göster.
             let a = self.area();
             self.g.contain(i, a, 0.0, 1.0);
@@ -299,6 +303,10 @@ impl App {
             self.g.text(icons::WARN, r(a.x, a.cy() - 92.0, a.w, 50.0), Ts::icon(38.0), d);
             self.g.text("Bu dosya gösterilemiyor", r(a.x, a.cy() - 34.0, a.w, 28.0), Ts::new(18.0, 600).c(), t);
             self.g.text(&e, r(a.cx() - 220.0, a.cy() - 2.0, 440.0, 48.0), T.c().wrap(), d);
+            if crate::pdf::locked(&e) {
+                self.tbtn(r(a.cx() - 90.0, a.cy() + 54.0, 180.0, 32.0), "Parolayı gir…", Act::Tool(Tool::Unlock), false, true);
+                return;
+            }
             self.tbtn(r(a.cx() - 90.0, a.cy() + 54.0, 180.0, 32.0), "Başka uygulamayla aç", Act::Tool(Tool::OpenWith), false, true);
         } else if self.buffering.elapsed().as_millis() > 0 {
             self.spinner(a.cx(), a.cy(), 13.0);
@@ -393,7 +401,7 @@ impl App {
             (!q.is_empty()).then_some((q, Act::Menu(Menu::Quality), "Kalite ve bit hızı"))
         } else if self.cur().is_some() {
             let fit = self.v.fit;
-            Some((format!("%{:.0}", self.v.z * 100.0), if fit { Act::Actual } else { Act::Fit }, if fit { "Gerçek boyut  1" } else { "Sığdır  0" }))
+            Some((format!("%{:.0}", self.v.z / self.one() * 100.0), if fit { Act::Actual } else { Act::Fit }, if fit { "Gerçek boyut  1" } else { "Sığdır  0" }))
         } else {
             None
         };
@@ -418,7 +426,11 @@ impl App {
     fn titles(&self) -> (String, String) {
         let Some(i) = self.item() else { return ("Better".into(), String::new()) };
         let mut s = vec![];
-        if self.items.len() > 1 {
+        if self.doc() {
+            if self.pages() > 0 {
+                s.push(format!("Sayfa {} / {}", self.page + 1, self.pages()));
+            }
+        } else if self.items.len() > 1 {
             s.push(format!("{} / {}", self.idx + 1, self.items.len()));
         }
         if self.video {
@@ -435,7 +447,7 @@ impl App {
             if w > 0 && self.p.has_video() {
                 s.push(format!("{w} × {h}"));
             }
-        } else if let Some(c) = self.cur() {
+        } else if let Some(c) = self.cur().filter(|_| !self.doc()) {
             s.push(format!("{} × {}", c.info.nat.0, c.info.nat.1));
         }
         if i.size > 0 {
@@ -501,16 +513,15 @@ impl App {
         let (w, h) = self.g.size();
         let avail = w - 24.0 - self.panel_a * (PANEL + 12.0);
         let (tw, gap) = (40.0, 4.0);
-        let n = self.items.len();
+        let (n, at) = self.strip_n();
+        let doc = self.doc();
         let content = n as f32 * (tw + gap) + 44.0;
         let sw = content.min(avail - 20.0).max(120.0);
         let a = r(12.0 + (avail - sw) / 2.0, h - STRIP - 12.0, sw, STRIP);
         self.g.panel(a, 16.0, k, true);
         self.hot(a, Act::Block, "");
-        let i = self.item().unwrap();
-        let cur_key = i.path.to_string_lossy().into_owned();
-        let _ = cur_key;
-        let to = self.idx as f32;
+        let path = self.item().unwrap().path.clone();
+        let to = at as f32;
         if (self.strip_x - to).abs() > 40.0 {
             self.strip_x = to;
         }
@@ -534,16 +545,21 @@ impl App {
             if c.x > inner.right() || c.right() < inner.x {
                 continue;
             }
-            self.thumb(j, c, 5.0, k);
-            let act = Act::Goto(j);
+            if doc {
+                self.thumb_key(&page_key(&path, j as u32), Kind::Pdf, c, 5.0, k, true);
+            } else {
+                self.thumb(j, c, 5.0, k);
+            }
+            let act = if doc { Act::Tool(Tool::PageSet(j as u32)) } else { Act::Goto(j) };
             let hv = self.hov(c, &act).min(1.0);
             if hv > 0.0 && grow < 0.5 {
                 self.g.round(c, 5.0, WHITE.a(0.18 * hv * k));
             }
             if grow > 0.5 {
-                self.g.ring(c, 5.0, WHITE.a(0.95 * k), 2.0);
+                let rc = if doc && !self.g.theme.dark { self.g.theme.accent.fade(k) } else { WHITE.a(0.95 * k) };
+                self.g.ring(c, 5.0, rc, 2.0);
             }
-            let title = self.items[j].title.clone();
+            let title = if doc { format!("Sayfa {}", j + 1) } else { self.items[j].title.clone() };
             let c2 = r(c.x.max(inner.x), c.y, (c.right().min(inner.right()) - c.x.max(inner.x)).max(0.0), c.h);
             self.hot(c2, act, &title);
         }
@@ -604,8 +620,14 @@ impl App {
                 } else if crate::items::is_url(&key) {
                     if logos { crate::net::get(&key, 3 << 20).and_then(|b| crate::decode::from_memory(&b, 320)) } else { Err(String::new()) }
                 } else {
-                    // '|' dosya adında bulunamaz: öne çıkan kart için büyük kapak isteği
+                    // '|' ve '?' dosya adında bulunamaz: öne çıkan kart için büyük kapak, belge için sayfa isteği
+                    let page = key.strip_prefix('?').and_then(|s| s.split_once('?')).and_then(|(n, p)| Some((n.parse().ok()?, p)));
                     match key.strip_prefix('|') {
+                        _ if page.is_some() => {
+                            let (n, p) = page.unwrap();
+                            let rq = crate::decode::Req { page: n, max: Some((200, 200)), ..crate::decode::Req::full(std::path::Path::new(p)) };
+                            crate::decode::decode(&rq).map(|o| std::sync::Arc::try_unwrap(o.pix).unwrap_or_else(|a| crate::decode::shrink(&a, a.w, a.h)))
+                        }
                         Some(p) => crate::decode::thumb(std::path::Path::new(p), 1280),
                         None => crate::decode::thumb(std::path::Path::new(&key), 320),
                     }
@@ -933,7 +955,7 @@ impl App {
         let vr = r(x + w - 90.0, y, 90.0, 20.0);
         self.g.text(&txt, vr, TS.r(), d);
         self.hot(vr, Act::SlReset(s), "Sıfırla");
-        let from = if matches!(s, Sl::Quality | Sl::SubSize | Sl::SubPos | Sl::SubOutline | Sl::Volume) { 0.0 } else { 0.5 };
+        let from = if matches!(s, Sl::Page | Sl::Quality | Sl::SubSize | Sl::SubPos | Sl::SubOutline | Sl::Volume) { 0.0 } else { 0.5 };
         self.track(r(x + 7.0, y + 20.0, w - 14.0, 20.0), s, v.clamp(0.0, 1.0), from, 4.0, 1.0);
         y + 46.0
     }
@@ -984,7 +1006,7 @@ impl App {
             let (n, inf) = (c.info.nat, c.info.clone());
             let ms = c.ms;
             let q = n.0 as f64 * n.1 as f64 / 1e6;
-            y = self.p_row(x, y, w, "Ölçü", &if q >= 1.0 && i.kind != Kind::Svg { format!("{} × {}  ({} MP)", n.0, n.1, fmt_num(q, 1)) } else { format!("{} × {}", n.0, n.1) });
+            y = self.p_row(x, y, w, "Ölçü", &if i.kind == Kind::Pdf { String::new() } else if q >= 1.0 && i.kind != Kind::Svg { format!("{} × {}  ({} MP)", n.0, n.1, fmt_num(q, 1)) } else { format!("{} × {}", n.0, n.1) });
             y = self.p_row(x, y, w, "Boyut", &fmt_size(i.size));
             y = self.p_row(x, y, w, "Değiştirilme", &fmt_date(i.time));
             for (l, v) in &inf.facts {
@@ -1134,6 +1156,18 @@ impl App {
                 y = self.p_note(x, y + 40.0, w, "Önizleme makinenin kendi JPEG'idir ve anında açılır. RAW işleme algılayıcı verisini çözer, daha uzun sürer.");
                 y = self.p_btns(x, y, w, &[b("Gömülü JPEG'i çıkar", Act::Tool(Tool::RawJpeg)), jpeg_out("JPEG'e çevir")]);
             }
+            Kind::Pdf => {
+                y = self.p_btns(x, y, w, &[bo("Sayfayı sığdır", Act::Fit, self.v.fit), b("Genişliğe sığdır", Act::Tool(Tool::FitWidth))]);
+                if info.pages > 1 {
+                    y = self.p_slider(x, y + 4.0, w, "Sayfa", Sl::Page);
+                    y = self.p_btns(x, y, w, &[b("Önceki", Act::Tool(Tool::Page(-1))), b("Sonraki", Act::Tool(Tool::Page(1))), b("Sayfaya git…", Act::Tool(Tool::GoTo))]);
+                }
+                y = self.p_title(x, y, w, "Görüntüye çevir (300 dpi)");
+                y = self.p_btns(x, y, w, &[b("Bu sayfayı PNG yap", Act::Tool(Tool::Quick(Fmt::Png))), jpeg_out("Bu sayfayı JPEG yap")]);
+                if info.pages > 1 {
+                    y = self.p_btns(x, y, w, &[b("Tüm sayfaları PNG yap", Act::Tool(Tool::PagesAll))]);
+                }
+            }
             Kind::Svg => {
                 y = self.p_btns(x, y, w, &[b("PNG 512", Act::Tool(Tool::SvgPng(512))), b("PNG 1024", Act::Tool(Tool::SvgPng(1024))), b("PNG 2048", Act::Tool(Tool::SvgPng(2048))), b("PNG 4096", Act::Tool(Tool::SvgPng(4096)))]);
                 y = self.p_btns(x, y, w, &[b("SVG kodunu kopyala", Act::Tool(Tool::SvgCopy)), b("Simge yap (.ico)", Act::Tool(Tool::Ico))]);
@@ -1160,7 +1194,7 @@ impl App {
             }
             _ => {}
         }
-        if info.pages > 1 {
+        if info.pages > 1 && k != Kind::Pdf {
             let sizes = info.page_sizes.clone();
             y = self.p_title(x, y, w, &if k == Kind::Ico { format!("{} boyut", info.pages) } else { format!("Sayfa {} / {}", info.page + 1, info.pages) });
             if info.pages <= 24 {
@@ -1590,11 +1624,19 @@ impl App {
         self.dense(a, 18.0);
         self.hot(a, Act::Block, "");
         let (t, d) = (self.g.theme.text, self.g.theme.dim);
-        self.g.text("Ağ yayını ya da liste aç", r(a.x + 22.0, a.y + 16.0, bw - 44.0, 26.0), Ts::new(16.0, 600), t);
-        self.g.text("M3U, M3U8, PLS, XSPF listeleri; HLS, DASH, RTSP, UDP yayınları", r(a.x + 22.0, a.y + 42.0, bw - 44.0, 20.0), TS, d);
-        let f = self.url.clone().unwrap();
-        self.field(r(a.x + 22.0, a.y + 74.0, bw - 44.0, 36.0), &f, "https://…", true);
-        self.tbtn(r(a.right() - 122.0, a.y + 126.0, 100.0, 32.0), "Aç", Act::UrlGo, false, true);
+        let (head, sub, hint, go) = match self.ask_for {
+            Ask::Url => ("Ağ yayını ya da liste aç", "M3U, M3U8, PLS, XSPF listeleri; HLS, DASH, RTSP, UDP yayınları".to_string(), "https://…", "Aç"),
+            Ask::Password => ("PDF parolası", "Parola kaydedilmez, Better kapanınca unutulur.".into(), "Parola", "Aç"),
+            Ask::Page => ("Sayfaya git", format!("1 ile {} arasında", self.pages()), "Sayfa numarası", "Git"),
+        };
+        self.g.text(head, r(a.x + 22.0, a.y + 16.0, bw - 44.0, 26.0), Ts::new(16.0, 600), t);
+        self.g.text(&sub, r(a.x + 22.0, a.y + 42.0, bw - 44.0, 20.0), TS, d);
+        let mut f = self.url.clone().unwrap();
+        if self.ask_for == Ask::Password {
+            f.text = "•".repeat(f.text.chars().count());
+        }
+        self.field(r(a.x + 22.0, a.y + 74.0, bw - 44.0, 36.0), &f, hint, true);
+        self.tbtn(r(a.right() - 122.0, a.y + 126.0, 100.0, 32.0), go, Act::UrlGo, false, true);
         self.tbtn(r(a.right() - 212.0, a.y + 126.0, 82.0, 32.0), "Vazgeç", Act::UrlCancel, false, false);
     }
     pub fn field(&mut self, a: R, f: &Field, hint: &str, focus: bool) {
@@ -1627,11 +1669,14 @@ impl App {
         let (w, h) = self.g.size();
         self.g.rect(r(0.0, 0.0, w, h), BLACK.a(0.45));
         self.hot(r(0.0, 0.0, w, h), Act::Help, "");
-        let cols: [(&str, &[(&str, &str)]); 3] = [
+        let mut cols: [(&str, &[(&str, &str)]); 3] = [
             ("Genel", &[("Ctrl+O", "Dosya aç"), ("Ctrl+U", "Adres ya da liste aç"), ("Ctrl+H", "Medya merkezi"), ("Ctrl+,", "Ayarlar"), ("G", "Tümünü göster"), ("F / F11", "Tam ekran"), ("I", "Bilgi"), ("T", "Türe özel araçlar"), ("Ctrl+C", "Kopyala"), ("Ctrl+Shift+C", "Yolu kopyala"), ("PgUp / PgDn", "Önceki / sonraki"), ("Esc", "Geri")]),
             ("Fotoğraf", &[("← →", "Gezin"), ("+ −", "Yakınlaştır"), ("0", "Sığdır"), ("1", "Gerçek boyut"), ("R", "Döndür"), ("H / V", "Aynala"), ("C", "Kırp"), ("E", "Düzenle"), ("P", "Renk seçici"), ("F5", "Slayt gösterisi"), (", .", "Animasyon karesi"), ("Del", "Çöp kutusu")]),
             ("Video", &[("Boşluk", "Oynat / duraklat"), ("← →", "5 saniye"), ("Shift+← →", "1 dakika"), ("↑ ↓", "Ses"), ("M", "Sesi kapat"), ("[ ]", "Hız"), (", .", "Kare kare"), ("A / B", "Aralık işaretle"), ("L", "Tekrarla"), ("S", "Altyazı ayarları"), ("Z / X", "Altyazıyı kaydır"), ("P", "Kareyi kaydet")]),
         ];
+        if self.doc() {
+            cols[1] = ("PDF", &[("Tekerlek / ↑ ↓", "Sayfayı kaydır"), ("Boşluk", "Bir ekran aşağı"), ("← / →", "Önceki / sonraki sayfa"), ("Home / End", "İlk / son sayfa"), ("Ctrl+G", "Sayfaya git"), ("W", "Genişliğe sığdır"), ("Ctrl+← / →", "Önceki / sonraki dosya")]);
+        }
         let bw = 780f32.min(w - 24.0);
         let a = r((w - bw) / 2.0, ((h - 400.0) / 2.0).max(10.0), bw, 400.0);
         self.dense(a, 18.0);

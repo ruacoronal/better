@@ -19,6 +19,7 @@ mod meta;
 mod mpv;
 mod net;
 mod pad;
+mod pdf;
 mod player;
 mod playlist;
 mod shell;
@@ -574,7 +575,7 @@ fn main() {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let pool = Pool::new((cores - 1).clamp(2, 6), false);
         let first = files.first().filter(|_| files.len() == 1).map(PathBuf::from).and_then(|p| std::path::absolute(p).ok()).filter(|p| p.is_file() && formats::kind_of(p).is_image());
-        let early = first.map(|p| decode::Req { max: Some(size), ..decode::Req::full(&p) });
+        let early = first.map(|p| decode::Req { max: Some(size), ..decode::Req::open(&p) });
         if let Some(rq) = early.clone() {
             let (tx, tag) = (tx.clone(), hash(&rq));
             pool.push(1000, tag, move || {

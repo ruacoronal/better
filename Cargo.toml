@@ -1,6 +1,6 @@
 [package]
 name = "better"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Windows için hızlı fotoğraf ve video görüntüleyici"
 
@@ -26,7 +26,7 @@ features = [
  "Win32_Graphics_DirectWrite","Win32_Graphics_Imaging","Win32_Graphics_Imaging_D2D","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_LibraryLoader",
  "Win32_System_Threading","Win32_System_Registry","Win32_System_DataExchange","Win32_System_Memory","Win32_System_Ole","Win32_System_Variant",
  "Win32_System_Power","Win32_System_Performance","Win32_System_SystemServices","Win32_System_IO","Win32_System_Time",
- "Win32_Storage_FileSystem","Win32_Storage_Compression","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Input_Touch","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_UI_Shell_PropertiesSystem",
+ "Win32_Storage_FileSystem","Win32_Storage_Compression","Data_Pdf","Foundation","Storage_Streams","UI","Win32_System_WinRT","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Input_Touch","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_UI_Shell_PropertiesSystem",
  "Win32_UI_HiDpi","Win32_UI_Controls","Win32_Security","Foundation_Numerics","Win32_UI_Input_XboxController","Win32_UI_Input","Win32_Networking_WinHttp","Win32_System_Diagnostics_Debug",
 ]
 

@@ -237,7 +237,7 @@ pub fn text(root: &str, key: &str, name: &str) -> Option<String> {
     }
 }
 const CAP: &str = "Better\\Capabilities";
-const IDS: [&str; 4] = ["Goruntu", "Video", "Ses", "Liste"];
+const IDS: [&str; 5] = ["Goruntu", "Video", "Ses", "Liste", "Belge"];
 /// Kaydın hangi exe ve sürümle yapıldığı; program taşınınca ya da güncellenince yenilenir.
 fn stamp(exe: &Path) -> String {
     format!("{} | {}", env!("CARGO_PKG_VERSION"), exe.display())
@@ -276,11 +276,13 @@ pub fn register(root: &str, exe: &Path) -> Result<(), String> {
     put(root, app, "FriendlyAppName", "Better")?;
     put(root, &format!("{app}\\DefaultIcon"), "", &icon)?;
     put(root, &format!("{app}\\shell\\open\\command"), "", &cmd)?;
+    let images = |pdf: bool| crate::formats::IMAGES.iter().filter(|(k, _)| (*k == crate::formats::Kind::Pdf) == pdf).flat_map(|(_, v)| v.iter().copied()).collect::<Vec<_>>();
     for (id, name, exts) in [
-        (IDS[0], "Görüntü", crate::formats::IMAGES.iter().flat_map(|(_, v)| v.iter().copied()).collect::<Vec<_>>()),
+        (IDS[0], "Görüntü", images(false)),
         (IDS[1], "Video", crate::formats::VIDEOS.to_vec()),
         (IDS[2], "Ses", crate::formats::AUDIOS.to_vec()),
         (IDS[3], "Oynatma listesi", crate::formats::PLAYLISTS.to_vec()),
+        (IDS[4], "PDF belgesi", images(true)),
     ] {
         let id = format!("Better.{id}");
         put(root, &format!("Classes\\{id}"), "", name)?;
@@ -370,6 +372,7 @@ mod tests {
         assert_eq!(get("Better\\Capabilities\\FileAssociations", ".mkv").unwrap(), "Better.Video");
         assert!(get("Better\\Capabilities\\FileAssociations", ".ts").is_none());
         assert!(get("Classes\\.png\\OpenWithProgids", "Better.Goruntu").is_some());
+        assert!(get("Classes\\.pdf\\OpenWithProgids", "Better.Belge").is_some());
         assert!(get("Classes\\.png\\OpenWithProgids", "Vitrin.Goruntu").is_none());
         assert_eq!(get(CAP, "Kayit").unwrap(), stamp(exe));
         remove(root, "Better");

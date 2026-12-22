@@ -12,6 +12,7 @@ pub struct Library {
     pub photos: Vec<Item>,
     pub music: Vec<Item>,
     pub lists: Vec<Item>,
+    pub docs: Vec<Item>,
 }
 const LIMIT: usize = 40_000;
 
@@ -65,6 +66,7 @@ pub fn scan(dirs: &[PathBuf]) -> Library {
                 Kind::Video => &mut l.videos,
                 Kind::Audio => &mut l.music,
                 Kind::Playlist => &mut l.lists,
+                Kind::Pdf => &mut l.docs,
                 Kind::Unknown => continue,
                 _ => &mut l.photos,
             };
@@ -85,7 +87,7 @@ pub fn scan(dirs: &[PathBuf]) -> Library {
             break;
         }
     }
-    for v in [&mut l.videos, &mut l.photos, &mut l.music, &mut l.lists] {
+    for v in [&mut l.videos, &mut l.photos, &mut l.music, &mut l.lists, &mut l.docs] {
         v.sort_by(|a, b| b.time.cmp(&a.time));
     }
     l

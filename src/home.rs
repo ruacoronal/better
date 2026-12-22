@@ -159,6 +159,7 @@ impl App {
                 rows.push(self.item_row("İzlemeye devam et", self.store.continuing(), w, 20));
                 rows.push(self.item_row("Son videolar", head(&l.videos, 60), w, 24));
                 rows.push(self.item_row("Son fotoğraflar", head(&l.photos, 200), p, 30));
+                rows.push(self.item_row("Belgeler", head(&l.docs, 100), 3.0 / 4.0, 24));
                 rows.push(self.item_row("Müzik", head(&l.music, 100), m, 24));
                 rows.push(self.item_row("Son açılan yayınlar", self.store.recent_streams(), w, 20));
                 rows.push(Some(self.list_row("TV ve listeler", self.store.lists.clone(), true)));
@@ -393,7 +394,7 @@ impl App {
             q.r.x = l;
         }
         let lib = &self.home.lib;
-        let empty = lib.videos.is_empty() && lib.photos.is_empty() && lib.music.is_empty();
+        let empty = lib.videos.is_empty() && lib.photos.is_empty() && lib.docs.is_empty() && lib.music.is_empty();
         if hs.is_empty() || empty && self.home.tab == 0 && hs.len() < 2 {
             self.home_empty(left, vw, h);
         }
@@ -665,8 +666,8 @@ impl App {
         let mut m: HashMap<&str, usize> = HashMap::new();
         let mut order: Vec<&str> = vec![];
         let list = self.items.iter().any(|i| !i.group.is_empty() && i.url);
-        let name = |i: &Item| -> usize { if i.kind.is_image() { 0 } else if i.kind == Kind::Audio { 2 } else { 1 } };
-        const KN: [&str; 3] = ["Fotoğraflar", "Videolar", "Müzik"];
+        let name = |i: &Item| -> usize { if i.kind == Kind::Pdf { 3 } else if i.kind.is_image() { 0 } else if i.kind == Kind::Audio { 2 } else { 1 } };
+        const KN: [&str; 4] = ["Fotoğraflar", "Videolar", "Müzik", "Belgeler"];
         let gof = |i: &'_ Item| -> String { if list { if i.group.is_empty() { "Diğer".into() } else { i.group.clone() } } else { KN[name(i)].into() } };
         let gs: Vec<String> = self.items.iter().map(gof).collect();
         for g in &gs {
