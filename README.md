@@ -34,3 +34,7 @@ python paketle.py yol\libmpv-2.dll
 ## Kullanılan bileşenler
 
 [mpv](https://mpv.io) ve [FFmpeg](https://ffmpeg.org) (LGPL 2.1+, ayrı DLL), [Inter](https://rsms.me/inter/) (OFL 1.1), [Phosphor Icons](https://phosphoricons.com) (MIT). Rust kütüphanelerinin lisansları kurulumdaki `lisanslar` klasöründedir.
+
+## Lisans
+
+Better'ın kendi kodu [MIT](LICENSE) lisanslıdır. Yukarıdaki bileşenler kendi lisanslarıyla dağıtılır.
