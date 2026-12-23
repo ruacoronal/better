@@ -1,4 +1,6 @@
 //! Çekim bilgileri (EXIF) ve konum.
+use crate::dil::tr;
+use crate::trf;
 use crate::util::fmt_num;
 use exif::{Exif, In, Tag, Value};
 use std::path::Path;
@@ -42,22 +44,22 @@ fn rows(e: &Exif) -> (Rows, Option<(f64, f64)>) {
     let (mk, md) = (text(e, Tag::Make).unwrap_or_default(), text(e, Tag::Model).unwrap_or_default());
     // "Canon" + "Canon EOS R5" yinelenmesin.
     let first = mk.split(' ').next().unwrap_or("").to_lowercase();
-    add("Makine", Some(if md.to_lowercase().starts_with(&first) { md } else { format!("{mk} {md}") }));
-    add("Objektif", text(e, Tag::LensModel));
-    add("Enstantane", num(e, Tag::ExposureTime).filter(|t| *t > 0.0).map(|t| if t < 0.3 { format!("1/{:.0} sn", 1.0 / t) } else { format!("{} sn", fmt_num(t, 1)) }));
-    add("Diyafram", num(e, Tag::FNumber).filter(|f| *f > 0.0).map(|f| format!("f/{}", fmt_num(f, 1))));
+    add(tr("Makine", "Camera"), Some(if md.to_lowercase().starts_with(&first) { md } else { format!("{mk} {md}") }));
+    add(tr("Objektif", "Lens"), text(e, Tag::LensModel));
+    add(tr("Enstantane", "Shutter speed"), num(e, Tag::ExposureTime).filter(|t| *t > 0.0).map(|t| if t < 0.3 { trf!("1/{:.0} sn", "1/{:.0} s", 1.0 / t) } else { trf!("{} sn", "{} s", fmt_num(t, 1)) }));
+    add(tr("Diyafram", "Aperture"), num(e, Tag::FNumber).filter(|f| *f > 0.0).map(|f| format!("f/{}", fmt_num(f, 1))));
     add("ISO", num(e, Tag::PhotographicSensitivity).map(|i| format!("{i:.0}")));
-    add("Odak uzaklığı", num(e, Tag::FocalLength).filter(|f| *f > 0.0).map(|f| format!("{} mm", fmt_num(f, if f.fract() > 0.05 { 1 } else { 0 }))));
-    add("Pozlama telafisi", num(e, Tag::ExposureBiasValue).filter(|b| b.abs() > 0.01).map(|b| format!("{b:+.1} EV").replace('.', ",")));
-    add("Flaş", num(e, Tag::Flash).map(|f| if f as u32 & 1 == 1 { "Patladı".into() } else { "Patlamadı".to_string() }));
-    add("Çekim zamanı", text(e, Tag::DateTimeOriginal).map(|d| {
+    add(tr("Odak uzaklığı", "Focal length"), num(e, Tag::FocalLength).filter(|f| *f > 0.0).map(|f| format!("{} mm", fmt_num(f, if f.fract() > 0.05 { 1 } else { 0 }))));
+    add(tr("Pozlama telafisi", "Exposure compensation"), num(e, Tag::ExposureBiasValue).filter(|b| b.abs() > 0.01).map(|b| format!("{b:+.1} EV")).map(|s| if crate::dil::en() { s } else { s.replace('.', ",") }));
+    add(tr("Flaş", "Flash"), num(e, Tag::Flash).map(|f| if f as u32 & 1 == 1 { tr("Patladı", "Fired").into() } else { tr("Patlamadı", "Did not fire").to_string() }));
+    add(tr("Çekim zamanı", "Date taken"), text(e, Tag::DateTimeOriginal).map(|d| {
         // "2024:05:01 14:03:22" → "01.05.2024 14:03"
         let c: Vec<&str> = d.split([':', ' ']).collect();
         if c.len() >= 5 { format!("{}.{}.{} {}:{}", c[2], c[1], c[0], c[3], c[4]) } else { d.clone() }
     }));
-    add("Yazılım", text(e, Tag::Software));
-    add("Fotoğrafçı", text(e, Tag::Artist));
+    add(tr("Yazılım", "Software"), text(e, Tag::Software));
+    add(tr("Fotoğrafçı", "Photographer"), text(e, Tag::Artist));
     let gps = coord(e, Tag::GPSLatitude, Tag::GPSLatitudeRef, "S").zip(coord(e, Tag::GPSLongitude, Tag::GPSLongitudeRef, "W")).filter(|g| g.0.abs() <= 90.0 && g.1.abs() <= 180.0);
-    add("Konum", gps.map(|g| format!("{:.5}, {:.5}", g.0, g.1)));
+    add(tr("Konum", "Location"), gps.map(|g| format!("{:.5}, {:.5}", g.0, g.1)));
     (v, gps)
 }

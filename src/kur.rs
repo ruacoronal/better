@@ -2,6 +2,8 @@
 //! program açılışta bu eki bulursa görüntüleyici yerine kurulum penceresini gösterir.
 //!
 //! Ek düzeni: [dosya verileri] [dizin] [dizin konumu u64] [exe boyu u64] ["BTRKUR01"]
+use crate::dil::tr;
+use crate::trf;
 use crate::gfx::*;
 use crate::icons;
 use crate::shell;
@@ -33,6 +35,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINST: &str = "Microsoft\\Windows\\CurrentVersion\\Uninstall\\Better";
 /// Kurulan dosyaların listesi; kaldırırken yalnızca bunlar silinir.
 const LIST: &str = "kurulum.txt";
+/// Ayar klasöründe Better'ın yazdığı bütün dosyalar; yeni bir dosya eklenince buraya da yazılmalı.
+const DATA: [&str; 7] = ["ayarlar.ini", "gecmis.tsv", "listeler.tsv", "klasorler.txt", "muzik.tsv", "duvar-kagidi.png", "puanlar.tsv"];
 
 // ---------------------------------------------------------------- paket
 
@@ -89,7 +93,7 @@ fn unpack(b: &[u8], raw: usize) -> Res<Vec<u8>> {
         let r = Decompress(h, Some(b.as_ptr() as *const _), b.len(), Some(o.as_mut_ptr() as *mut _), raw, Some(&mut n));
         let _ = CloseDecompressor(h);
         r.map_err(|e| e.message())?;
-        if n == raw { Ok(o) } else { Err("eksik veri".into()) }
+        if n == raw { Ok(o) } else { Err(tr("eksik veri", "missing data").into()) }
     }
 }
 
@@ -109,7 +113,7 @@ fn places() -> Res<Places> {
     }
     let known = |id: &windows::core::GUID| unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_CREATE, None).map_err(|e| e.message())?;
-        let s = p.to_string().map_err(|_| "Klasör yolu okunamadı".to_string());
+        let s = p.to_string().map_err(|_| tr("Klasör yolu okunamadı", "The folder path couldn't be read").to_string());
         CoTaskMemFree(Some(p.0 as *const _));
         s.map(PathBuf::from)
     };
@@ -128,7 +132,7 @@ fn shortcut(at: &Path, exe: &Path) -> Res<()> {
         let go = || -> windows::core::Result<()> {
             l.SetPath(&HSTRING::from(exe))?;
             l.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap_or(exe)))?;
-            l.SetDescription(w!("Hızlı fotoğraf ve video görüntüleyici"))?;
+            l.SetDescription(if crate::dil::en() { w!("Fast photo and video viewer") } else { w!("Hızlı fotoğraf ve video görüntüleyici") })?;
             l.SetIconLocation(&HSTRING::from(exe), 0)?;
             l.cast::<IPersistFile>()?.Save(&HSTRING::from(at), true)
         };
@@ -163,30 +167,113 @@ fn close_running(dir: &Path) -> Res<()> {
             }
             let _ = CloseHandle(p);
             if !done {
-                return Err("Better hâlâ açık. Kapatıp yeniden deneyin.".into());
+                return Err(tr("Better hâlâ açık, süren bir işlemi olabilir. Kapatıp yeniden deneyin; hiçbir dosya değiştirilmedi.", "Better is still open and may have a task running. Close it and try again; no files were changed.").into());
             }
         }
     }
     Ok(())
 }
-fn write(at: &Path, b: &[u8]) -> Res<()> {
-    let bad = |e: std::io::Error| format!("{} yazılamadı: {e}", crate::util::file_name(at));
-    if let Some(d) = at.parent() {
-        std::fs::create_dir_all(d).map_err(bad)?;
+/// Dosyaları topluca yeniler. Önce hepsi `.yeni` adıyla yazılır, eskiler yedeklenir, sonra yer değiştirilir;
+/// değişken `keep` çağrılmadan düşerse her şey eski hâline döner.
+struct Swap {
+    /// (hedef, eski sürümü var mı, yer değiştirdi mi)
+    v: Vec<(PathBuf, bool, bool)>,
+    done: bool,
+}
+fn side(p: &Path, e: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(e);
+    s.into()
+}
+impl Swap {
+    fn prepare(files: &[(PathBuf, Vec<u8>)], step: &dyn Fn(f32)) -> Res<Swap> {
+        let mut s = Swap { v: vec![], done: false };
+        for (i, (at, b)) in files.iter().enumerate() {
+            let bad = |e: std::io::Error| trf!("{} yazılamadı: {e}", "{} couldn't be written: {e}", crate::util::file_name(at));
+            if let Some(d) = at.parent() {
+                std::fs::create_dir_all(d).map_err(bad)?;
+            }
+            s.v.push((at.clone(), at.exists(), false));
+            let mut f = File::create(side(at, ".yeni")).map_err(bad)?;
+            std::io::Write::write_all(&mut f, b).and_then(|_| f.sync_all()).map_err(bad)?;
+            step((i + 1) as f32 / files.len() as f32);
+        }
+        Ok(s)
     }
-    // Önce yanına yazılır, sonra yer değiştirir: yarıda kalan kurulum eski sürümü bozmaz.
-    let tmp = at.with_extension("yeni");
-    std::fs::write(&tmp, b).map_err(bad)?;
-    std::fs::rename(&tmp, at).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        bad(e)
-    })
+    fn commit(&mut self) -> Res<()> {
+        for (at, old, moved) in &mut self.v {
+            let (new, bak) = (side(at, ".yeni"), side(at, ".eski"));
+            let bad = |e: std::io::Error| trf!("{} yenilenemedi: {e}", "{} couldn't be replaced: {e}", crate::util::file_name(at));
+            if *old {
+                let _ = std::fs::remove_file(&bak);
+                // Sabit bağ anlıktır ve özgün ad hiç boş kalmaz; desteklenmeyen diskte kopyalanır.
+                std::fs::hard_link(&*at, &bak).or_else(|_| std::fs::copy(&*at, &bak).map(|_| ())).map_err(bad)?;
+            }
+            let mut n = 0;
+            while let Err(e) = std::fs::rename(&new, &*at) {
+                if n == 8 {
+                    return Err(bad(e));
+                }
+                n += 1;
+                std::thread::sleep(Duration::from_millis(60 * n)); // virüs tarayıcısı dosyayı bir an tutabilir
+            }
+            *moved = true;
+        }
+        Ok(())
+    }
+    fn keep(mut self) {
+        self.done = true;
+    }
+}
+impl Drop for Swap {
+    fn drop(&mut self) {
+        for (at, old, moved) in self.v.iter().rev() {
+            let bak = side(at, ".eski");
+            if !self.done && *moved {
+                if *old {
+                    let _ = std::fs::rename(&bak, at);
+                } else {
+                    let _ = std::fs::remove_file(at);
+                }
+            }
+            let _ = std::fs::remove_file(side(at, ".yeni"));
+            // Geri alma başarısız olduysa yedek tek sağlam kopyadır, silinmez.
+            if at.exists() {
+                let _ = std::fs::remove_file(bak);
+            }
+        }
+    }
+}
+/// Aynı anda tek kurulum: ikinci kez başlatılan kurulum dosyalara dokunmadan durur.
+struct Only(HANDLE);
+impl Only {
+    fn new(dir: &Path) -> Res<Only> {
+        let n = wide(&format!("Local\\BetterKurulum-{:08x}", crc32(dir.to_string_lossy().to_lowercase().as_bytes())));
+        unsafe {
+            let h = CreateMutexW(None, false, pcw(&n)).map_err(|e| e.message())?;
+            if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                Ok(Only(h))
+            } else {
+                let _ = CloseHandle(h);
+                Err(tr("Başka bir Better kurulumu sürüyor. Bitmesini bekleyin.", "Another Better installation is in progress. Wait for it to finish.").into())
+            }
+        }
+    }
+}
+impl Drop for Only {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 fn install(p: &Pack, desktop: bool, step: &dyn Fn(f32)) -> Res<PathBuf> {
-    let pl = places()?;
-    close_running(&pl.dir)?;
-    step(0.05);
-    let io = |e: std::io::Error| format!("Kurulum dosyası okunamadı: {e}");
+    install_to(places()?, p, desktop, step)
+}
+fn install_to(pl: Places, p: &Pack, desktop: bool, step: &dyn Fn(f32)) -> Res<PathBuf> {
+    let _only = Only::new(&pl.dir)?;
+    let io = |e: std::io::Error| trf!("Kurulum dosyası okunamadı: {e}", "The installer file couldn't be read: {e}");
     let mut f = File::open(&p.exe).map_err(io)?;
     let mut part = |at: u64, n: u64| -> Res<Vec<u8>> {
         let mut b = vec![0u8; n as usize];
@@ -199,28 +286,53 @@ fn install(p: &Pack, desktop: bool, step: &dyn Fn(f32)) -> Res<PathBuf> {
     let (mut out, mut done, mut size) = (vec![("Better.exe".to_string(), part(0, p.exe_len)?)], 0, p.exe_len);
     for e in &p.files {
         let b = unpack(&part(e.at, e.packed)?, e.raw as usize).ok().filter(|b| crc32(b) == e.crc);
-        out.push((e.name.clone(), b.ok_or("Kurulum dosyası bozuk. Yeniden indirip deneyin.")?));
+        out.push((e.name.clone(), b.ok_or(tr("Kurulum dosyası bozuk. Yeniden indirip deneyin.", "The installer file is damaged. Download it again."))?));
         done += e.raw;
         size += e.raw;
-        step(0.05 + 0.65 * done as f32 / total as f32);
-    }
-    let n = out.len() as f32;
-    for (i, (name, b)) in out.iter().enumerate() {
-        write(&pl.dir.join(name), b)?;
-        step(0.70 + 0.18 * (i + 1) as f32 / n);
+        step(0.60 * done as f32 / total as f32);
     }
     let names: Vec<&str> = out.iter().map(|o| o.0.as_str()).chain([LIST]).collect();
-    write(&pl.dir.join(LIST), names.join("\r\n").as_bytes())?;
-
+    let list = names.join("\r\n").into_bytes();
+    // Program dosyası en son yer değiştirir: o yenilendiyse yanındakiler de yenidir.
+    let files: Vec<(PathBuf, Vec<u8>)> = std::iter::once((LIST.to_string(), list)).chain(out.into_iter().rev()).map(|(n, b)| (pl.dir.join(n), b)).collect();
+    let mut sw = Swap::prepare(&files, &|p| step(0.60 + 0.25 * p))?;
+    drop(files);
+    // Yeni sürüm diskte hazır; açık pencereler ancak şimdi kapatılır.
+    close_running(&pl.dir)?;
+    let before = shell::text(&pl.root, UNINST, "DisplayVersion");
+    let r = sw.commit().and_then(|_| settle(&pl, desktop, size));
+    if r.is_err() {
+        drop(sw); // eski dosyalar geri gelir
+        match before {
+            Some(v) => {
+                let _ = shell::put(&pl.root, UNINST, "DisplayVersion", &v);
+            }
+            None => {
+                shell::unregister(&pl.root);
+                shell::drop_key(&pl.root, UNINST);
+                for l in [pl.menu.join("Better.lnk"), pl.desk.join("Better.lnk")] {
+                    let _ = std::fs::remove_file(l);
+                }
+                let _ = std::fs::remove_dir(pl.dir.join("lisanslar"));
+                let _ = std::fs::remove_dir(&pl.dir);
+            }
+        }
+        return r;
+    }
+    sw.keep();
+    step(1.0);
+    r
+}
+/// Kısayollar, "Yüklü uygulamalar" kaydı ve dosya türleri.
+fn settle(pl: &Places, desktop: bool, size: u64) -> Res<PathBuf> {
     let exe = pl.dir.join("Better.exe");
     let _ = std::fs::create_dir_all(&pl.menu);
-    shortcut(&pl.menu.join("Better.lnk"), &exe).map_err(|e| format!("Başlat menüsü kısayolu oluşturulamadı: {e}"))?;
+    shortcut(&pl.menu.join("Better.lnk"), &exe).map_err(|e| trf!("Başlat menüsü kısayolu oluşturulamadı: {e}", "The Start menu shortcut couldn't be created: {e}"))?;
     let lnk = pl.desk.join("Better.lnk");
     if desktop {
         let _ = std::fs::create_dir_all(&pl.desk);
-        shortcut(&lnk, &exe).map_err(|e| format!("Masaüstü kısayolu oluşturulamadı: {e}"))?;
+        shortcut(&lnk, &exe).map_err(|e| trf!("Masaüstü kısayolu oluşturulamadı: {e}", "The desktop shortcut couldn't be created: {e}"))?;
     }
-    step(0.92);
     let s = exe.to_string_lossy();
     for (k, v) in [
         ("DisplayName", "Better".to_string()),
@@ -237,12 +349,17 @@ fn install(p: &Pack, desktop: bool, step: &dyn Fn(f32)) -> Res<PathBuf> {
         shell::put_num(&pl.root, UNINST, k, v)?;
     }
     shell::register(&pl.root, &exe)?;
-    step(1.0);
+    // Sınama: en son adımda bile hata olsa kurulum geri alınabilmeli.
+    #[cfg(feature = "arac")]
+    if std::env::var_os("BETTER_KUR_BOZ").is_some() {
+        return Err("Sınama hatası".into());
+    }
     Ok(exe)
 }
 fn uninstall(wipe: bool, step: &dyn Fn(f32)) -> Res<()> {
     let pl = places()?;
-    let dir = installed(&pl.root).ok_or("Kurulu bir Better bulunamadı.")?;
+    let dir = installed(&pl.root).ok_or(tr("Kurulu bir Better bulunamadı.", "No installed copy of Better was found."))?;
+    let _only = Only::new(&dir)?;
     close_running(&dir)?;
     step(0.2);
     let exe = dir.join("Better.exe");
@@ -267,7 +384,7 @@ fn uninstall(wipe: bool, step: &dyn Fn(f32)) -> Res<()> {
     let _ = std::fs::remove_dir(dir.join("lisanslar"));
     if wipe {
         if let Some(d) = crate::util::Settings::load().path.parent() {
-            for f in ["ayarlar.ini", "gecmis.tsv", "listeler.tsv", "klasorler.txt"] {
+            for f in DATA {
                 let _ = std::fs::remove_file(d.join(f));
             }
             let _ = std::fs::remove_dir(d);
@@ -283,7 +400,7 @@ fn uninstall(wipe: bool, step: &dyn Fn(f32)) -> Res<()> {
         let _ = std::fs::remove_dir(&dir);
     }
     step(1.0);
-    if left.is_empty() { Ok(()) } else { Err(format!("Bazı dosyalar silinemedi: {}", left.join(", "))) }
+    if left.is_empty() { Ok(()) } else { Err(trf!("Bazı dosyalar silinemedi: {}", "Some files couldn't be deleted: {}", left.join(", "))) }
 }
 static LATER: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn finish_removal() {
@@ -327,8 +444,12 @@ struct Ui {
     mouse: (f32, f32),
     over: Option<On>,
     press: Option<On>,
+    /// Klavyeyle seçilen düğme.
+    foc: Option<On>,
     hot: Vec<(R, On)>,
     exe: Option<PathBuf>,
+    /// Better'ın kendi güncellemesi: soru sorulmaz, bitince pencere kapanır.
+    auto: bool,
     size: f64,
     last: Instant,
 }
@@ -385,7 +506,7 @@ impl Ui {
         if let Some(i) = &self.logo {
             self.g.contain(i, r(16.0, 14.0, 22.0, 22.0), 0.0, 1.0);
         }
-        let (t, c) = (if self.removing() { "Better'ı kaldır" } else { "Better Kurulumu" }, self.ink(0.85));
+        let (t, c) = (if self.removing() { tr("Better'ı kaldır", "Uninstall Better") } else { tr("Better Kurulumu", "Better Setup") }, self.ink(0.85));
         self.g.text(t, r(46.0, 14.0, 220.0, 22.0), Ts::new(12.5, 600), c);
         let q = r(w - 92.0, 8.0, 80.0, 36.0);
         self.g.panel(q, 18.0, 1.0, true);
@@ -411,21 +532,21 @@ impl Ui {
         };
         let rm = self.removing();
         let (head, sub) = match (&self.stage, rm) {
-            (Stage::Ask, false) => ("Better".to_string(), format!("Fotoğraf, video ve medya merkezi  ·  {VERSION}")),
-            (Stage::Ask, true) => ("Better kaldırılsın mı?".into(), "Fotoğraf ve videolarınıza dokunulmaz.".into()),
-            (Stage::Work, false) => (if self.update { "Güncelleniyor" } else { "Kuruluyor" }.into(), "Birkaç saniye sürer.".into()),
-            (Stage::Work, true) => ("Kaldırılıyor".into(), "Birkaç saniye sürer.".into()),
-            (Stage::Done, false) => (if self.update { "Better güncellendi" } else { "Better kuruldu" }.into(), "Başlat menüsünde ve sağ tık → Birlikte aç listesinde.".into()),
-            (Stage::Done, true) => ("Better kaldırıldı".into(), "Dosyalarınız olduğu yerde duruyor.".into()),
-            (Stage::Fail(_), false) => ("Kurulamadı".into(), String::new()),
-            (Stage::Fail(_), true) => ("Tamamı kaldırılamadı".into(), String::new()),
+            (Stage::Ask, false) => ("Better".to_string(), trf!("Fotoğraf, video ve medya merkezi  ·  {VERSION}", "Photos, videos and media center  ·  {VERSION}")),
+            (Stage::Ask, true) => (tr("Better kaldırılsın mı?", "Uninstall Better?").into(), tr("Fotoğraf ve videolarınıza dokunulmaz.", "Your photos and videos won't be touched.").into()),
+            (Stage::Work, false) => (if self.update { tr("Güncelleniyor", "Updating") } else { tr("Kuruluyor", "Installing") }.into(), tr("Birkaç saniye sürer.", "This takes a few seconds.").into()),
+            (Stage::Work, true) => (tr("Kaldırılıyor", "Uninstalling").into(), tr("Birkaç saniye sürer.", "This takes a few seconds.").into()),
+            (Stage::Done, false) => (if self.update { tr("Better güncellendi", "Better has been updated") } else { tr("Better kuruldu", "Better is installed") }.into(), tr("Başlat menüsünde ve sağ tık → Birlikte aç listesinde.", "Find it in the Start menu and under right-click → Open with.").into()),
+            (Stage::Done, true) => (tr("Better kaldırıldı", "Better has been uninstalled").into(), tr("Dosyalarınız olduğu yerde duruyor.", "Your files are right where they were.").into()),
+            (Stage::Fail(_), false) => (tr("Kurulamadı", "Installation failed").into(), String::new()),
+            (Stage::Fail(_), true) => (tr("Tamamı kaldırılamadı", "Couldn't remove everything").into(), String::new()),
         };
         line(self, &head, 162.0, 27.0, 700, 0.97);
         line(self, &sub, 203.0, 13.5, 400, 0.66);
         let by = h - 104.0;
         match self.stage.clone() {
             Stage::Ask => {
-                let rows: &[&str] = if rm { &["Ayarları, listeleri ve geçmişi de sil"] } else { &["Masaüstüne kısayol koy", "Kurulum bitince aç"] };
+                let rows: &[&str] = if rm { &[tr("Ayarları, listeleri ve geçmişi de sil", "Also delete settings, lists and history")] } else { &[tr("Masaüstüne kısayol koy", "Add a desktop shortcut"), tr("Kurulum bitince aç", "Open when finished")] };
                 let a = r(cx - 180.0, 244.0, 360.0, rows.len() as f32 * 46.0);
                 self.g.panel(a, 18.0, 1.0, true);
                 for (i, t) in rows.iter().enumerate() {
@@ -448,13 +569,13 @@ impl Ui {
                     self.g.circle(s.x + 13.0 + 18.0 * k, s.cy(), 11.0, WHITE);
                     self.hot.push((c, On::Opt(i)));
                 }
-                let b = if rm { "Kaldır" } else if self.update { "Güncelle" } else { "Kur" };
+                let b = if rm { tr("Kaldır", "Remove") } else if self.update { tr("Güncelle", "Update") } else { tr("Kur", "Install") };
                 if rm {
-                    self.pill(r(cx - 156.0, by, 150.0, 42.0), "Vazgeç", false, On::Close);
+                    self.pill(r(cx - 156.0, by, 150.0, 42.0), tr("Vazgeç", "Cancel"), false, On::Close);
                     self.pill(r(cx + 6.0, by, 150.0, 42.0), b, true, On::Go);
                 } else {
                     self.pill(r(cx - 90.0, by, 180.0, 42.0), b, true, On::Go);
-                    let s = format!("Yalnızca sizin hesabınıza kurulur, yönetici izni istemez  ·  {:.0} MB", self.size);
+                    let s = trf!("Yalnızca sizin hesabınıza kurulur, yönetici izni istemez  ·  {:.0} MB", "Installs only for your account, no administrator rights needed  ·  {:.0} MB", self.size);
                     line(self, &s, h - 42.0, 11.5, 400, 0.52);
                 }
             }
@@ -466,22 +587,28 @@ impl Ui {
                 self.g.round(a, 4.0, f);
                 self.g.round(r(a.x, a.y, (a.w * self.bar).max(8.0), a.h), 4.0, ac);
             }
-            Stage::Done if rm => self.pill(r(cx - 75.0, by, 150.0, 42.0), "Kapat", false, On::Close),
+            Stage::Done if rm => self.pill(r(cx - 75.0, by, 150.0, 42.0), tr("Kapat", "Close"), false, On::Close),
             Stage::Done => {
                 let a = r(cx - 200.0, 246.0, 400.0, 74.0);
                 self.g.panel(a, 18.0, 1.0, true);
                 let c = self.ink(0.8);
-                self.g.text("Çift tıklayınca Better açılsın istiyorsanız varsayılan yapın. Windows son onayı size bırakır.", r(a.x + 18.0, a.y + 16.0, a.w - 36.0, 44.0), Ts::new(13.0, 400).c().wrap(), c);
-                self.pill(r(cx - 176.0, by, 170.0, 42.0), "Varsayılan yap…", false, On::Second);
-                let (l, on) = if self.opts[1] { ("Bitti", On::Close) } else { ("Better'ı aç", On::Go) };
+                self.g.text(tr("Çift tıklayınca Better açılsın istiyorsanız varsayılan yapın. Windows son onayı size bırakır.", "If you want double-click to open Better, make it the default. Windows leaves the final choice to you."), r(a.x + 18.0, a.y + 16.0, a.w - 36.0, 44.0), Ts::new(13.0, 400).c().wrap(), c);
+                self.pill(r(cx - 176.0, by, 170.0, 42.0), tr("Varsayılan yap…", "Set as default…"), false, On::Second);
+                let (l, on) = if self.opts[1] { (tr("Bitti", "Done"), On::Close) } else { (tr("Better'ı aç", "Open Better"), On::Go) };
                 self.pill(r(cx + 6.0, by, 170.0, 42.0), l, true, on);
             }
             Stage::Fail(e) => {
                 let c = self.ink(0.8);
                 self.g.text(&e, r(50.0, 210.0, w - 100.0, 90.0), Ts::new(13.5, 400).c().wrap(), c);
-                self.pill(r(cx - 156.0, by, 150.0, 42.0), "Kapat", false, On::Close);
-                self.pill(r(cx + 6.0, by, 150.0, 42.0), "Yeniden dene", true, On::Go);
+                self.pill(r(cx - 156.0, by, 150.0, 42.0), tr("Kapat", "Close"), false, On::Close);
+                self.pill(r(cx + 6.0, by, 150.0, 42.0), tr("Yeniden dene", "Try again"), true, On::Go);
             }
+        }
+        if let Some((a, _)) = self.foc.and_then(|f| self.hot.iter().find(|q| q.1 == f)) {
+            let c = self.g.theme.accent;
+            // Pencere düğmelerinin tıklama alanı kenara kadar uzanır; halka simgeyi sarar.
+            let b = if a.y <= 8.0 { r(a.cx() - 15.0, a.cy() - 15.0, 30.0, 30.0) } else { a.inset(-3.0) };
+            self.g.ring(b, (b.h / 2.0).min(24.0), c, 2.5);
         }
         let _ = self.g.end(true);
         busy
@@ -500,7 +627,7 @@ impl Ui {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             }
-            let r = if p.is_some() { pack().ok_or("Kurulum dosyası okunamadı.".to_string()).and_then(|p| install(&p, o[0], &step)).map(Some) } else { uninstall(o[0], &step).map(|_| None) };
+            let r = if p.is_some() { pack().ok_or(tr("Kurulum dosyası okunamadı.", "The installer file couldn't be read.").to_string()).and_then(|p| install(&p, o[0], &step)).map(Some) } else { uninstall(o[0], &step).map(|_| None) };
             // Çubuk dolduğu görülmeden ekran değişmesin.
             std::thread::sleep(Duration::from_millis(900).saturating_sub(t.elapsed()).max(Duration::from_millis(250)));
             *RESULT.lock().unwrap() = Some(r);
@@ -509,9 +636,11 @@ impl Ui {
 }
 
 fn open(exe: &Path) {
+    // Güncellemeden önce açık olan dosya (src/guncel.rs verir) yeniden açılır.
+    let last = std::env::args().skip(1).find_map(|a| a.strip_prefix("--ac=").map(String::from)).filter(|p| crate::items::is_url(p) || Path::new(p).exists());
     let _ = {
         use std::process::{Command, Stdio};
-        Command::new(exe).current_dir(exe.parent().unwrap_or(exe)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        Command::new(exe).args(last).current_dir(exe.parent().unwrap_or(exe)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
     };
 }
 fn act(h: HWND, on: On) {
@@ -594,7 +723,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                         open(e);
                     }
                 }
+                go &= u.auto;
             });
+            if go {
+                let _ = DestroyWindow(h);
+                return LRESULT(0);
+            }
             let _ = InvalidateRect(h, None, false);
             return LRESULT(0);
         }
@@ -633,7 +767,26 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_KEYDOWN => {
             match wp.0 as u16 {
-                0x0D => act(h, On::Go),
+                0x09 => {
+                    let back = GetKeyState(0x10) < 0;
+                    UI.with(|u| {
+                        if let Some(u) = u.borrow_mut().as_mut() {
+                            // Önce içerik, en son pencere düğmeleri.
+                            let (top, mut v): (Vec<On>, Vec<On>) = u.hot.iter().map(|q| q.1).partition(|o| matches!(o, On::Close | On::Min));
+                            v.extend(top);
+                            let n = v.len().max(1);
+                            let at = u.foc.and_then(|f| v.iter().position(|o| *o == f));
+                            u.foc = v.get(match (at, back) { (Some(i), false) => (i + 1) % n, (Some(i), true) => (i + n - 1) % n, (None, _) => 0 }).copied();
+                        }
+                    });
+                    let _ = InvalidateRect(h, None, false);
+                }
+                k @ (0x0D | 0x20) => {
+                    let f = UI.with(|u| u.borrow().as_ref().and_then(|u| u.foc.filter(|f| u.hot.iter().any(|q| q.1 == *f))));
+                    if let Some(o) = f.or((k == 0x0D).then_some(On::Go)) {
+                        act(h, o);
+                    }
+                }
                 0x1B => act(h, On::Close),
                 _ => {}
             }
@@ -664,6 +817,7 @@ pub fn run() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |k: &str| args.iter().any(|a| a.eq_ignore_ascii_case(k));
     let rm = has("--kaldir");
+    crate::dil::set(crate::util::Settings::load().num("dil", 0.0) as u8);
     let p = if rm { None } else { pack() };
     if !rm && p.is_none() {
         return false;
@@ -683,15 +837,16 @@ pub fn run() -> bool {
         finish_removal();
         std::process::exit(r.is_err() as i32);
     }
-    if let Err(e) = window(p) {
+    // Bu anahtarı eski sürümler de kullanır (src/guncel.rs); anlamı değişmemeli.
+    if let Err(e) = window(p, has("--guncelle")) {
         unsafe {
-            MessageBoxW(None, pcw(&wide(&format!("Kurulum penceresi açılamadı.\n\n{e}"))), w!("Better"), MB_ICONERROR);
+            MessageBoxW(None, pcw(&wide(&trf!("Kurulum penceresi açılamadı.\n\n{e}", "The setup window couldn't be opened.\n\n{e}"))), w!("Better"), MB_ICONERROR);
         }
     }
     finish_removal();
     std::process::exit(0);
 }
-fn window(p: Option<Pack>) -> Res<()> {
+fn window(p: Option<Pack>, auto: bool) -> Res<()> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.message())?.into();
         let wc = WNDCLASSEXW {
@@ -714,7 +869,7 @@ fn window(p: Option<Pack>) -> Res<()> {
         let s = dx as f32 / 96.0;
         let (w, h) = ((W * s) as i32, (H * s) as i32);
         let k = mi.rcWork;
-        let title = if p.is_some() { w!("Better Kurulumu") } else { w!("Better'ı kaldır") };
+        let title = if p.is_some() { if crate::dil::en() { w!("Better Setup") } else { w!("Better Kurulumu") } } else { if crate::dil::en() { w!("Uninstall Better") } else { w!("Better'ı kaldır") } };
         let quiet = crate::util::hidden();
         let (mut x, mut y, mut ex) = ((k.left + k.right - w) / 2, (k.top + k.bottom - h) / 2, WS_EX_NOREDIRECTIONBITMAP);
         if quiet {
@@ -731,9 +886,12 @@ fn window(p: Option<Pack>) -> Res<()> {
         let logo = crate::decode::from_memory(include_bytes!("../varlik/simge.svg"), 256).ok().and_then(|p| upload(&p).ok()).and_then(|t| g.img(&t));
         let size = p.as_ref().map_or(0.0, |p| (p.exe_len + p.files.iter().map(|f| f.raw).sum::<u64>()) as f64 / 1048576.0);
         let update = places().is_ok_and(|p| installed(&p.root).is_some());
-        let opts = if p.is_some() { [true, true] } else { [false, false] };
+        let auto = auto && update && p.is_some();
+        // Kendi güncellemesinde masaüstü kısayolu yalnızca zaten varsa yenilenir.
+        let desk = !auto || places().is_ok_and(|p| p.desk.join("Better.lnk").exists());
+        let opts = if p.is_some() { [desk, true] } else { [false, false] };
         let ui = Ui {
-            g, logo, update, opts, size,
+            g, logo, update, auto, opts, size,
             pack: p,
             stage: Stage::Ask,
             knob: opts.map(|o| o as u8 as f32),
@@ -741,12 +899,20 @@ fn window(p: Option<Pack>) -> Res<()> {
             mouse: (-1.0, -1.0),
             over: None,
             press: None,
+            foc: None,
             hot: vec![],
             exe: None,
             last: Instant::now(),
         };
         UI.with(|u| *u.borrow_mut() = Some(ui));
-        with(|u| u.paint());
+        with(|u| {
+            if u.auto {
+                u.start();
+                // Sonucu bu zamanlayıcı toplar; pencere hiç çizilmese de iş tamamlanmalı.
+                SetTimer(hwnd, 1, 10, None);
+            }
+            u.paint()
+        });
         let _ = ShowWindow(hwnd, if quiet { SW_SHOWNOACTIVATE } else { SW_SHOW });
         if !quiet {
             let _ = SetForegroundWindow(hwnd);
@@ -766,5 +932,81 @@ mod tests {
     #[test]
     fn crc() {
         assert_eq!(crc32(b"123456789"), 0xCBF43926);
+    }
+    fn state(d: &Path) -> Vec<(String, String)> {
+        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().flatten().map(|f| (f.file_name().to_string_lossy().into_owned(), std::fs::read_to_string(f.path()).unwrap_or_default())).collect();
+        v.sort();
+        v
+    }
+    /// Yarıda kalan güncelleme bütün dosyaları eski sürüme döndürmeli.
+    #[test]
+    fn failed_update_rolls_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = std::env::temp_dir().join(format!("better-kur-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["a.dll", "b.exe"] {
+            std::fs::write(d.join(f), "1.0").unwrap();
+        }
+        let old = state(&d);
+        let new: Vec<(PathBuf, Vec<u8>)> = ["a.dll", "yeni.txt", "b.exe"].iter().map(|f| (d.join(f), b"2.0".to_vec())).collect();
+        // Son dosya kilitli: ilk ikisi yenilenmişken hata gelir
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(d.join("b.exe")).unwrap();
+        let mut s = Swap::prepare(&new, &|_| {}).unwrap();
+        assert!(s.commit().is_err());
+        drop(s);
+        drop(hold);
+        assert_eq!(state(&d), old);
+        // Hazırlıkta vazgeçilirse de iz kalmaz
+        drop(Swap::prepare(&new, &|_| {}).unwrap());
+        assert_eq!(state(&d), old);
+        let mut s = Swap::prepare(&new, &|_| {}).unwrap();
+        s.commit().unwrap();
+        s.keep();
+        assert_eq!(state(&d).iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["2.0"; 3]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+    /// Aynı güvence kurulumun kendisinde: kilitli dosyada da, dosyalar yenilendikten sonraki hatada da eski sürüm kalır.
+    #[test]
+    fn failed_install_keeps_the_old_version() {
+        use std::os::windows::fs::OpenOptionsExt;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let k = std::env::temp_dir().join(format!("better-kurulum-{}", std::process::id()));
+        let root = format!("Software\\BetterTest\\kur{}", std::process::id());
+        let at = || Places { dir: k.join("Programs"), menu: k.join("Menu"), desk: k.join("Masa"), root: root.clone() };
+        let d = at().dir;
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["Better.exe", "libmpv-2.dll"] {
+            std::fs::write(d.join(f), "1.0").unwrap();
+        }
+        shell::put(&root, UNINST, "DisplayVersion", "1.0").unwrap();
+        std::fs::write(k.join("kur.exe"), "2.0").unwrap();
+        let p = Pack { exe: k.join("kur.exe"), exe_len: 3, files: vec![] };
+        let now = || (state(&d), shell::text(&root, UNINST, "DisplayVersion"));
+        let old = now();
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(d.join("Better.exe")).unwrap();
+        assert!(install_to(at(), &p, false, &|_| {}).is_err());
+        drop(hold);
+        assert_eq!(now(), old);
+        // Dosyalar yerine konduktan sonra: Başlat menüsü klasörünün yerinde bir dosya var
+        std::fs::write(k.join("Menu"), "").unwrap();
+        assert!(install_to(at(), &p, false, &|_| {}).is_err());
+        assert_eq!(now(), old);
+        std::fs::remove_file(k.join("Menu")).unwrap();
+        install_to(at(), &p, false, &|_| {}).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("Better.exe")).unwrap(), "2.0");
+        assert_eq!(now().1.as_deref(), Some(VERSION));
+        shell::unregister(&root);
+        shell::drop_key(&root, UNINST);
+        std::fs::remove_dir_all(k).unwrap();
+    }
+    #[test]
+    fn single_installer() {
+        let a = Only::new(Path::new("C:\\sinama")).unwrap();
+        // Adlı kilit aynı iş parçacığına yeniden verilir; ikinci kurulum başka süreçtir.
+        assert!(std::thread::spawn(|| Only::new(Path::new("c:\\SINAMA")).is_err()).join().unwrap());
+        drop(a);
+        assert!(std::thread::spawn(|| Only::new(Path::new("c:\\sinama")).is_ok()).join().unwrap());
     }
 }

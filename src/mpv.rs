@@ -1,8 +1,11 @@
 //! libmpv'nin çalışma anında yüklenen ince sarmalayıcısı.
 //! DLL yalnızca ilk video/ses açıldığında yüklenir; böylece fotoğraf açılışı hiç yavaşlamaz.
+use crate::dil::tr;
+use crate::trf;
 use crate::decode::Pix;
+use crate::guvenli::Out;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows::core::PCSTR;
 use windows::Win32::System::LibraryLoader::*;
@@ -65,11 +68,9 @@ const F_BYTES: c_int = 9;
 pub const EV_NONE: c_int = 0;
 pub const EV_SHUTDOWN: c_int = 1;
 pub const EV_LOG: c_int = 2;
-pub const EV_CMD_REPLY: c_int = 5;
-pub const EV_START_FILE: c_int = 6;
+pub const EV_COMMAND_REPLY: c_int = 5;
 pub const EV_END_FILE: c_int = 7;
 pub const EV_FILE_LOADED: c_int = 8;
-pub const EV_VIDEO_RECONFIG: c_int = 17;
 pub const EV_PLAYBACK_RESTART: c_int = 21;
 pub const EV_PROPERTY: c_int = 22;
 
@@ -208,11 +209,11 @@ fn with_args<R>(args: &[&str], f: impl FnOnce(*const *const c_char) -> R) -> R {
 }
 impl Mpv {
     pub fn new(opts: &[(&str, &str)]) -> Result<Mpv, String> {
-        let a = api().ok_or("libmpv-2.dll program klasöründe bulunamadı")?;
+        let a = api().ok_or(tr("libmpv-2.dll program klasöründe bulunamadı", "libmpv-2.dll wasn't found in the program folder"))?;
         unsafe {
             let h = (a.create)();
             if h.is_null() {
-                return Err("Video motoru başlatılamadı".into());
+                return Err(tr("Video motoru başlatılamadı", "The video engine couldn't be started").into());
             }
             let m = Mpv(h);
             // Kullanıcının mpv.conf dosyası ve betikleri bu uygulamayı etkilemesin.
@@ -240,8 +241,9 @@ impl Mpv {
         let r = with_args(args, |p| unsafe { (api().unwrap().command)(self.0, p) });
         if r < 0 { Err(err(r)) } else { Ok(()) }
     }
-    pub fn cmd_async(&self, id: u64, args: &[&str]) {
-        with_args(args, |p| unsafe { (api().unwrap().command_async)(self.0, id, p) });
+    /// Eksi değer: komut kuyruğa hiç alınmadı, yanıtı da gelmeyecek.
+    pub fn cmd_async(&self, id: u64, args: &[&str]) -> i32 {
+        with_args(args, |p| unsafe { (api().unwrap().command_async)(self.0, id, p) })
     }
     pub fn cmd_ret(&self, args: &[&str]) -> Result<Val, String> {
         unsafe {
@@ -293,13 +295,13 @@ impl Mpv {
             }
             if e.id == EV_END_FILE {
                 let ef = unsafe { &*(e.data as *const EventEndFile) };
-                return if ef.reason == 4 { Err(err(ef.error)) } else if id == EV_END_FILE { Ok(()) } else { Err("Dosya beklenmedik biçimde bitti".into()) };
+                return if ef.reason == 4 { Err(err(ef.error)) } else if id == EV_END_FILE { Ok(()) } else { Err(tr("Dosya beklenmedik biçimde bitti", "The file ended unexpectedly").into()) };
             }
             if e.id == EV_SHUTDOWN {
-                return if id == EV_END_FILE { Ok(()) } else { Err("Video motoru kapandı".into()) };
+                return if id == EV_END_FILE { Ok(()) } else { Err(tr("Video motoru kapandı", "The video engine closed").into()) };
             }
         }
-        Err("Zaman aşımı".into())
+        Err(tr("Zaman aşımı", "Timed out").into())
     }
 }
 pub fn log_event(e: &Event) {
@@ -317,13 +319,13 @@ pub fn log_event(e: &Event) {
 pub fn err(code: c_int) -> String {
     unsafe { cstr((api().unwrap().error_string)(code)) }
 }
-pub fn available() -> bool {
-    api().is_some()
-}
 
 /// WIC ve diğer çözücülerin tanımadığı görüntüleri FFmpeg ile açar (JP2, PCX, SGI, DPX, XPM…).
 pub fn decode_still(path: &Path) -> Result<Pix, String> {
-    let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("aid", "no"), ("sid", "no"), ("pause", "yes"), ("hwdec", "no"), ("keep-open", "yes"), ("image-display-duration", "inf"), ("audio-display", "no")])?;
+    let m = Mpv::new(&[("vo", "null"), ("ao", "null"), ("aid", "no"), ("sid", "no"), ("pause", "yes"), ("hwdec", "no"), ("keep-open", "yes"), ("image-display-duration", "inf"), ("audio-display", "no"),
+        // Görüntü sanılan bir liste ya da başvuru dosyası ağa bağlanamaz, devasa boyut söyleyen başlık bellek isteyemez.
+        ("access-references", "no"), ("demuxer-lavf-o", "protocol_whitelist=[file]"), ("vd-lavc-o", &format!("max_pixels={}", crate::sinir::cap() / 8)),
+    ])?;
     m.cmd(&["loadfile", &path.to_string_lossy()])?;
     m.wait_for(EV_PLAYBACK_RESTART, 15.0)?;
     grab(&m)
@@ -333,11 +335,11 @@ pub fn grab(m: &Mpv) -> Result<Pix, String> {
     let v = m.cmd_ret(&["screenshot-raw", "video", "bgra"]).or_else(|_| m.cmd_ret(&["screenshot-raw", "video"]))?;
     let (w, h, st) = (v.get("w").int() as usize, v.get("h").int() as usize, v.get("stride").int() as usize);
     let fmt = v.get("format").str().to_string();
-    let Val::Bytes(b) = v.get("data") else { return Err("Kare alınamadı".into()) };
+    let Val::Bytes(b) = v.get("data") else { return Err(tr("Kare alınamadı", "The frame couldn't be captured").into()) };
     if w == 0 || h == 0 || st < w * 4 || b.len() < st * (h - 1) + w * 4 {
-        return Err("Kare alınamadı".into());
+        return Err(tr("Kare alınamadı", "The frame couldn't be captured").into());
     }
-    let mut out = vec![0u8; w * h * 4];
+    let mut out = crate::sinir::zeroed(crate::sinir::area(w as u64, h as u64, 4))?;
     let mut opaque = true;
     for y in 0..h {
         let (d, s) = (&mut out[y * w * 4..][..w * 4], &b[y * st..][..w * 4]);
@@ -365,15 +367,38 @@ pub enum Conv {
     Lossless,
 }
 /// Video dönüştürme/kesme. Ayrı bir mpv örneğinde çalışır, oynatmayı etkilemez.
-pub fn convert(src: &Path, dst: &Path, kind: Conv, range: Option<(f64, f64)>, height: u32, kbps: u32, progress: impl Fn(f32)) -> Result<(), String> {
+pub fn convert(src: &Path, dst: &Out, kind: Conv, range: Option<(f64, f64)>, height: u32, kbps: u32, progress: impl Fn(f32)) -> Result<PathBuf, String> {
+    deliver(dst, |t| {
+        let d = convert_to(src, t, kind, range, height, kbps, &progress)?;
+        // Kayıpsız kesim anahtar karelerde bölünür; süresi istenenden biraz farklı olabilir.
+        Ok(if kind == Conv::Lossless { d - 12.0 } else { d })
+    })
+}
+/// Sonucu önce geçici dosyaya yazdırır; açılıp süresi doğrulanmadan hedefe konmaz. `run` beklenen süreyi döndürür (bilinmiyorsa 0).
+fn deliver(dst: &Out, run: impl FnOnce(&Path) -> Result<f64, String>) -> Result<PathBuf, String> {
+    let tmp = dst.temp();
+    let want = run(&tmp.0)?;
+    if crate::guvenli::stopped() {
+        return Err(crate::guvenli::STOPPED.into());
+    }
+    check_output(&tmp.0)?;
+    let got = length(&tmp.0).map_err(|_| tr("Çıktı dosyası bozuk çıktı, kaydedilmedi. Diskte yer olduğundan emin olun.", "The output file was damaged and wasn't saved. Make sure there is enough disk space.").to_string())?;
+    if want.is_finite() && got + 1.0 + want * 0.02 < want {
+        return Err(trf!("Çıktı eksik kaldı ({} yerine {}), kaydedilmedi. Kaynak dosya yarım olabilir ya da diskte yer kalmamıştır.", "The output is incomplete (expected {}, got {}) and wasn't saved. The source file may be cut short, or the disk may be full.", crate::util::fmt_time(want), crate::util::fmt_time(got)));
+    }
+    dst.put(tmp).map_err(|e| trf!("Kaydedilemedi: {e}", "Couldn't save: {e}"))
+}
+fn convert_to(src: &Path, dst: &Path, kind: Conv, range: Option<(f64, f64)>, height: u32, kbps: u32, progress: &dyn Fn(f32)) -> Result<f64, String> {
     let (s, d) = (src.to_string_lossy().into_owned(), dst.to_string_lossy().into_owned());
     if kind == Conv::Lossless {
-        let (a, b) = range.ok_or("Önce A ve B noktalarını işaretleyin")?;
+        let (a, b) = range.ok_or(tr("Önce A ve B noktalarını işaretleyin", "Mark points A and B first"))?;
         // Paketler yeniden kodlanmadan aralığın önbelleği dosyaya yazılır.
         let tmp = std::env::temp_dir().to_string_lossy().into_owned();
         let ra = format!("{:.0}", (b - a) + 30.0);
+        // Gömülü kapak video akışı sayılır; ses kapsayıcılarına yazılamaz, etiketlerle ayrıca taşınır.
+        let vid = if crate::formats::kind_of(dst) == crate::formats::Kind::Audio { "no" } else { "auto" };
         let m = Mpv::new(&[
-            ("vo", "null"), ("ao", "null"), ("pause", "yes"), ("cache", "yes"), ("cache-on-disk", "yes"), ("demuxer-cache-dir", &tmp), ("demuxer-max-bytes", "16GiB"),
+            ("vid", vid), ("vo", "null"), ("ao", "null"), ("pause", "yes"), ("cache", "yes"), ("cache-on-disk", "yes"), ("demuxer-cache-dir", &tmp), ("demuxer-max-bytes", "16GiB"),
             ("demuxer-max-back-bytes", "1GiB"), ("demuxer-readahead-secs", &ra), ("cache-secs", &ra), ("hwdec", "no"), ("start", &format!("{a:.3}")),
         ])?;
         m.cmd(&["loadfile", &s])?;
@@ -387,13 +412,16 @@ pub fn convert(src: &Path, dst: &Path, kind: Conv, range: Option<(f64, f64)>, he
                 break;
             }
             if t0.elapsed().as_secs() > 600 {
-                return Err("Aralık okunamadı".into());
+                return Err(tr("Aralık okunamadı", "The range couldn't be read").into());
+            }
+            if crate::guvenli::stopped() {
+                return Err(crate::guvenli::STOPPED.into());
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
             while m.wait(0.0).id != EV_NONE {}
         }
         m.cmd(&["dump-cache", &format!("{a:.3}"), &format!("{b:.3}"), &d])?;
-        return check_output(dst);
+        return Ok(b - a);
     }
     let mut o: Vec<(&str, String)> = vec![("o", d), ("hwdec", "no".into()), ("sid", "no".into())];
     match kind {
@@ -409,37 +437,195 @@ pub fn convert(src: &Path, dst: &Path, kind: Conv, range: Option<(f64, f64)>, he
         o.push(("start", format!("{a:.3}")));
         o.push(("end", format!("{b:.3}")));
     }
-    let ov: Vec<(&str, &str)> = o.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let m = Mpv::new(&ov)?;
-    m.cmd(&["loadfile", &s])?;
-    loop {
-        let e = m.wait(0.2);
-        match e.id {
-            EV_LOG => log_event(e),
-            EV_END_FILE => {
-                let ef = unsafe { &*(e.data as *const EventEndFile) };
-                if ef.reason == 4 {
-                    return Err(err(ef.error));
+    match encode_run(&o, src, range, progress) {
+        // Windows'un kodlayıcısı kare hızı bilinmeyen (ekran kaydı, WebM) ve 144'ün üstündeki videoları reddeder: saniyede 60 kareye sabitlenir.
+        Err(_) if kind == Conv::Mp4 && !crate::guvenli::stopped() => {
+            for (k, v) in &mut o {
+                if *k == "vf" {
+                    *v = v.replacen("lavfi=[", "lavfi=[fps=60,", 1);
                 }
-                break;
             }
-            EV_SHUTDOWN => break,
-            _ => {}
+            encode_run(&o, src, range, progress)
         }
-        let (mut a, mut b) = (0.0, m.get("duration").num());
-        if let Some(r) = range {
-            (a, b) = r;
-        }
-        if b > a {
-            progress((((m.get("time-pos").num() - a) / (b - a)) as f32).clamp(0.0, 1.0));
-        }
+        r => r,
     }
-    drop(m); // kapanışta dosya sonu yazılır
-    check_output(dst)
 }
 fn check_output(p: &Path) -> Result<(), String> {
     match std::fs::metadata(p) {
         Ok(m) if m.len() > 0 => Ok(()),
-        _ => Err("Çıktı dosyası oluşturulamadı".into()),
+        _ => Err(tr("Çıktı dosyası oluşturulamadı", "The output file couldn't be created").into()),
     }
+}
+
+// ---------------------------------------------------------------- ses araçları
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Aud {
+    Mp3,
+    M4a,
+    Opus,
+    Ogg,
+    Flac,
+    Alac,
+    Wav,
+}
+impl Aud {
+    pub fn ext(self) -> &'static str {
+        match self {
+            Aud::Mp3 => "mp3",
+            Aud::M4a | Aud::Alac => "m4a",
+            Aud::Opus => "opus",
+            Aud::Ogg => "ogg",
+            Aud::Flac => "flac",
+            Aud::Wav => "wav",
+        }
+    }
+    pub fn lossless(self) -> bool {
+        matches!(self, Aud::Flac | Aud::Alac | Aud::Wav)
+    }
+}
+/// Dönüştürürken uygulanacak işlemler.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudFx {
+    pub range: Option<(f64, f64)>,
+    /// Baştan ve sondan yumuşak geçiş (sn).
+    pub fade: f64,
+    /// Ses düzeyini −14 LUFS'a getir.
+    pub level: bool,
+    pub mono: bool,
+}
+/// Kodlama işini bitene kadar yürütür; çıktının beklenen süresini döndürür.
+fn encode_run(o: &[(&str, String)], src: &Path, span: Option<(f64, f64)>, progress: &dyn Fn(f32)) -> Result<f64, String> {
+    let ov: Vec<(&str, &str)> = o.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let m = Mpv::new(&ov)?;
+    m.cmd(&["loadfile", &src.to_string_lossy()])?;
+    let mut dur = 0.0;
+    loop {
+        if crate::guvenli::stopped() {
+            return Err(crate::guvenli::STOPPED.into());
+        }
+        let e = m.wait(0.1);
+        match e.id {
+            EV_LOG => log_event(e),
+            EV_END_FILE => {
+                let ef = unsafe { &*(e.data as *const EventEndFile) };
+                // Değişken düşerken mpv kapanır ve dosyanın sonu yazılır.
+                return if ef.reason == 4 { Err(err(ef.error)) } else { Ok(span.map_or(dur, |s| if dur > 0.0 { s.1.min(dur) - s.0 } else { s.1 - s.0 })) };
+            }
+            EV_SHUTDOWN => return Err(tr("Video motoru beklenmedik biçimde durdu", "The video engine stopped unexpectedly").into()),
+            _ => {}
+        }
+        dur = m.get("duration").num().max(dur);
+        let (a, b) = span.unwrap_or((0.0, dur));
+        if b > a {
+            progress((((m.get("time-pos").num() - a) / (b - a)) as f32).clamp(0.0, 1.0));
+        }
+    }
+}
+/// Dosyanın süresi; açılamıyorsa hata.
+fn length(p: &Path) -> Result<f64, String> {
+    let m = Mpv::new(&[("vid", if crate::formats::kind_of(p) == crate::formats::Kind::Audio { "no" } else { "auto" }), ("vo", "null"), ("hwdec", "no"), ("sid", "no"), ("ao", "null"), ("pause", "yes")])?;
+    m.cmd(&["loadfile", &p.to_string_lossy()])?;
+    m.wait_for(EV_PLAYBACK_RESTART, 10.0)?;
+    Ok(m.get("duration").num())
+}
+/// Aralığı yeniden kodlamadan ayırır. Sonuç açılıp süresi denetlenmeden hedefe konmaz.
+pub fn cut_audio(src: &Path, dst: &Out, range: (f64, f64), progress: impl Fn(f32)) -> Result<PathBuf, String> {
+    let tmp = dst.temp();
+    let r = convert_to(src, &tmp.0, Conv::Lossless, Some(range), 0, 0, &progress).and_then(|want| match length(&tmp.0) {
+        Ok(d) if (d - want).abs() < 1.0 + want * 0.02 => Ok(()),
+        _ => Err(String::new()),
+    });
+    if crate::guvenli::stopped() {
+        return Err(crate::guvenli::STOPPED.into());
+    }
+    r.map_err(|_| tr("Bu ses türü yeniden kodlamadan kesilemiyor. Dönüştür bölümü aynı aralığı kaydedebilir.", "This audio type can't be cut without re-encoding. The Convert section can save the same range.").to_string())?;
+    dst.put(tmp).map_err(|e| trf!("Kaydedilemedi: {e}", "Couldn't save: {e}"))
+}
+/// Ham tek kanallı 16 bit örnekler (dalga biçimi ve tayf için).
+pub fn pcm(src: &Path, dst: &Path, hz: u32) -> Result<(), String> {
+    let o = [("o", dst.to_string_lossy().into_owned()), ("of", "s16le".into()), ("oac", "pcm_s16le".into()), ("vid", "no".into()), ("sid", "no".into()), ("audio-samplerate", hz.to_string()), ("audio-channels", "mono".into())];
+    encode_run(&o, src, None, &|_| {})?;
+    check_output(dst)
+}
+/// EBU R128 ölçümü: (LUFS, tepe dBTP, değişim aralığı LU).
+pub fn loudness(src: &Path, progress: &dyn Fn(f32)) -> Result<(f64, f64, f64), String> {
+    let m = Mpv::new(&[("vid", "no"), ("sid", "no"), ("ao", "null"), ("ao-null-untimed", "yes"), ("keep-open", "yes"), ("af", "@olc:lavfi=[ebur128=peak=true:metadata=1]")])?;
+    m.cmd(&["loadfile", &src.to_string_lossy()])?;
+    m.wait_for(EV_PLAYBACK_RESTART, 20.0)?;
+    let t0 = std::time::Instant::now();
+    while !m.get("eof-reached").flag() {
+        if crate::guvenli::stopped() {
+            return Err(crate::guvenli::STOPPED.into());
+        }
+        if m.wait(0.05).id == EV_SHUTDOWN || t0.elapsed().as_secs() > 900 {
+            return Err(tr("Ses ölçülemedi", "The loudness couldn't be measured").into());
+        }
+        progress((m.get("percent-pos").num() / 100.0) as f32);
+    }
+    let v = m.get("af-metadata/olc");
+    let g = |k: &str| v.get(k).str().parse::<f64>().ok().filter(|v| v.is_finite());
+    let pk = ["lavfi.r128.true_peak", "lavfi.r128.true_peaks_ch0", "lavfi.r128.true_peaks_ch1"].iter().filter_map(|k| g(k)).fold(f64::NEG_INFINITY, f64::max);
+    match g("lavfi.r128.I") {
+        // Süzgeç tepe değerini doğrusal (0–1) verir.
+        Some(i) if i > -69.0 => Ok((i, if pk > 0.0 { 20.0 * pk.log10() } else { 0.0 }, g("lavfi.r128.LRA").unwrap_or(0.0))),
+        _ => Err(tr("Dosya sessiz ya da ölçülemeyecek kadar kısa", "The file is silent or too short to measure").into()),
+    }
+}
+pub fn convert_audio(src: &Path, dst: &Out, k: Aud, kbps: u32, fx: AudFx, dur: f64, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
+    deliver(dst, |t| {
+        let d = convert_audio_to(src, t, k, kbps, fx, dur, progress)?;
+        // Etiketi yazılamayan türlerde dönüştürme yine de geçerlidir.
+        let _ = check_output(t).and_then(|_| crate::audio::copy_tags(src, t, fx.range));
+        Ok(d)
+    })
+}
+fn convert_audio_to(src: &Path, dst: &Path, k: Aud, kbps: u32, fx: AudFx, dur: f64, progress: &dyn Fn(f32)) -> Result<f64, String> {
+    let mut o: Vec<(&str, String)> = vec![("o", dst.to_string_lossy().into_owned()), ("vid", "no".into()), ("sid", "no".into())];
+    let (of, ac) = match k {
+        Aud::Mp3 => ("mp3", "libmp3lame"),
+        Aud::M4a => ("ipod", "aac"),
+        Aud::Alac => ("ipod", "alac"),
+        Aud::Opus => ("opus", "libopus"),
+        Aud::Ogg => ("ogg", "libvorbis"),
+        Aud::Flac => ("flac", "flac"),
+        Aud::Wav => ("wav", "pcm_s16le"),
+    };
+    o.push(("of", of.into()));
+    o.push(("oac", ac.into()));
+    if !k.lossless() {
+        o.push(("oacopts", format!("b={}k", kbps.clamp(32, 510))));
+    }
+    if k == Aud::Opus {
+        o.push(("audio-samplerate", "48000".into()));
+    }
+    let (a, b) = fx.range.unwrap_or((0.0, dur));
+    let mut f = vec![];
+    if fx.mono {
+        f.push("pan=mono|c0=0.5*c0+0.5*c1".to_string());
+    }
+    if fx.level {
+        let (i, tp, _) = loudness(src, &|p| progress(p * 0.4))?;
+        // Doğrusal kazanç: parçanın kendi inişi çıkışı korunur, tepe −1 dBTP'yi geçmez.
+        f.push(format!("volume={:.2}dB", (-14.0 - i).min(-1.0 - tp)));
+    }
+    if fx.fade > 0.0 && b > a {
+        let d = fx.fade.min((b - a) / 2.0);
+        f.push(format!("afade=t=in:st={a:.3}:d={d:.3}"));
+        f.push(format!("afade=t=out:st={:.3}:d={d:.3}", b - d));
+    }
+    if !f.is_empty() {
+        o.push(("af", format!("lavfi=[{}]", f.join(","))));
+    }
+    if let Some((a, b)) = fx.range {
+        o.push(("start", format!("{a:.3}")));
+        o.push(("end", format!("{b:.3}")));
+    }
+    let base = if fx.level { 0.4 } else { 0.0 };
+    encode_run(&o, src, Some((a, b)).filter(|r| r.1 > r.0), &|p| progress(base + p * (1.0 - base)))
+}
+/// Süzgeç zincirini dosyaya uygular (sınama için).
+#[cfg(feature = "arac")]
+pub fn render_with(src: &Path, dst: &Path, af: &str) -> Result<(), String> {
+    let o = [("o", dst.to_string_lossy().into_owned()), ("of", "wav".into()), ("oac", "pcm_s16le".into()), ("vid", "no".into()), ("audio-channels", "stereo".into()), ("af", af.into())];
+    encode_run(&o, src, None, &|_| {}).map(|_| ())
 }

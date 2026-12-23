@@ -1,7 +1,9 @@
 //! Kaydetme, dönüştürme ve biçime özel kayıpsız işlemler.
+use crate::dil::tr;
+use crate::trf;
 use crate::decode::{orient, shrink, wic, Pix, Res};
 use crate::util::par_rows;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::core::{GUID, PWSTR};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::*;
@@ -14,8 +16,24 @@ pub struct Adjust {
     pub contrast: f32,
     pub saturation: f32,
     pub temp: f32,
+    /// Yeşil–macenta dengesi.
+    pub tint: f32,
+    pub shadows: f32,
+    pub lights: f32,
+    pub sharp: f32,
+    pub noise: f32,
 }
+/// Sıcaklık ve tonun en uçta kanallara etkisi.
+pub const K_TEMP: f32 = 0.3;
+pub const K_TINT: f32 = 0.25;
 impl Adjust {
+    /// Matrisle anlatılamayan bir ton ayarı yok.
+    pub fn flat_tone(&self) -> bool {
+        self.shadows == 0.0 && self.lights == 0.0
+    }
+    pub fn flat(&self) -> bool {
+        self.flat_tone() && self.sharp == 0.0 && self.noise == 0.0
+    }
     pub fn is_zero(&self) -> bool {
         *self == Adjust::default()
     }
@@ -26,7 +44,7 @@ impl Adjust {
         let off = (1.0 - c) * 0.5;
         let s = 1.0 + self.saturation;
         let (lr, lg, lb) = (0.2126 * (1.0 - s), 0.7152 * (1.0 - s), 0.0722 * (1.0 - s));
-        let t = [1.0 + 0.18 * self.temp, 1.0 + 0.02 * self.temp, 1.0 - 0.18 * self.temp];
+        let t = [1.0 + K_TEMP * self.temp, 1.0 - K_TINT * self.tint, 1.0 - K_TEMP * self.temp];
         let sat = [[lr + s, lr, lr], [lg, lg + s, lg], [lb, lb, lb + s]];
         let mut m = [0f32; 20];
         for i in 0..3 {
@@ -52,10 +70,10 @@ pub fn apply(p: &mut Pix, m: &[f32; 20]) {
     });
 }
 /// Görünüm dönüşümü: önce saat yönünde `rot`×90°, sonra yatay/dikey ayna.
-pub fn transform(p: Pix, rot: u8, fh: bool, fv: bool) -> Pix {
-    let p = orient(p, [1, 6, 3, 8][rot as usize & 3]);
-    let p = if fh { orient(p, 2) } else { p };
-    if fv { orient(p, 4) } else { p }
+pub fn transform(p: Pix, rot: u8, fh: bool, fv: bool) -> Result<Pix, String> {
+    let p = orient(p, [1, 6, 3, 8][rot as usize & 3])?;
+    let p = if fh { orient(p, 2)? } else { p };
+    if fv { orient(p, 4) } else { Ok(p) }
 }
 pub fn crop(p: &Pix, x: u32, y: u32, w: u32, h: u32) -> Pix {
     let (x, y) = (x.min(p.w - 1), y.min(p.h - 1));
@@ -120,6 +138,71 @@ fn flatten(p: &Pix) -> Vec<u8> {
     d
 }
 pub fn encode(p: &Pix, f: Fmt, q: f32) -> Res<Vec<u8>> {
+    encode_with(p, f, q, None)
+}
+/// Çekim bilgileriyle birlikte kodlar. TIFF, BMP ve HEIC çıktısı bilgi taşımaz.
+pub fn encode_with(p: &Pix, f: Fmt, q: f32, exif: Option<&[u8]>) -> Res<Vec<u8>> {
+    let Some(x) = exif.filter(|_| f != Fmt::Webp) else { return encode_plain(p, f, q, exif) };
+    let mut b = encode_plain(p, f, q, None)?;
+    match f {
+        Fmt::Jpeg if x.len() < 65_000 => {
+            // APP1, JFIF başlığından hemen sonra gelmeli.
+            let at = segments(&b)?.0.first().filter(|s| s.0 == 0xE0).map_or(2, |s| s.2);
+            let s = [&[0xFF, 0xE1][..], &(x.len() as u16 + 8).to_be_bytes(), b"Exif\0\0", x].concat();
+            b.splice(at..at, s);
+        }
+        Fmt::Png => {
+            let body = [b"eXIf", x].concat();
+            let mut c = flate2::Crc::new();
+            c.update(&body);
+            b.splice(33..33, [&(x.len() as u32).to_be_bytes()[..], &body, &c.sum().to_be_bytes()].concat());
+        }
+        _ => {}
+    }
+    Ok(b)
+}
+/// Özgün dosyanın çekim bilgilerini kopyaya uygun biçimde yeniden kurar: yön 1 olur (pikseller zaten çevrildi),
+/// ölçü yenilenir; küçük resim, üretici notları ve dosyaya özgü yapı bilgileri taşınmaz.
+pub fn carry_exif(src: &Path, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut r = exif::Reader::new();
+    r.continue_on_error(true);
+    let e = match r.read_from_container(&mut std::io::BufReader::new(std::fs::File::open(src).ok()?)) {
+        Ok(e) => e,
+        Err(exif::Error::PartialResult(p)) => p.into_inner().0,
+        Err(_) => return None,
+    };
+    rebuild_exif(&e, w, h)
+}
+fn rebuild_exif(e: &exif::Exif, w: u32, h: u32) -> Option<Vec<u8>> {
+    use exif::{Context, Field, In, Tag, Value};
+    let keep = |f: &&Field| {
+        let base = [Tag::ImageDescription, Tag::Make, Tag::Model, Tag::XResolution, Tag::YResolution, Tag::ResolutionUnit, Tag::Software, Tag::DateTime, Tag::Artist, Tag::Copyright];
+        let skip = [Tag::MakerNote, Tag::PixelXDimension, Tag::PixelYDimension];
+        f.ifd_num == In::PRIMARY && match f.tag.context() {
+            Context::Tiff => base.contains(&f.tag),
+            Context::Exif => !skip.contains(&f.tag),
+            Context::Gps => true,
+            _ => false,
+        } && match &f.value {
+            Value::Unknown(..) => false,
+            Value::Undefined(v, _) => v.len() < 16_384,
+            Value::Ascii(v) => v.iter().map(|x| x.len()).sum::<usize>() < 16_384,
+            _ => true,
+        }
+    };
+    let v: Vec<&Field> = e.fields().filter(keep).collect();
+    if v.is_empty() {
+        return None;
+    }
+    let own = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+    let own = [own(Tag::Orientation, Value::Short(vec![1])), own(Tag::PixelXDimension, Value::Long(vec![w])), own(Tag::PixelYDimension, Value::Long(vec![h]))];
+    let mut o = std::io::Cursor::new(vec![]);
+    let mut x = exif::experimental::Writer::new();
+    v.into_iter().chain(&own).for_each(|f| x.push_field(f));
+    x.write(&mut o, false).ok()?;
+    Some(o.into_inner())
+}
+fn encode_plain(p: &Pix, f: Fmt, q: f32, exif: Option<&[u8]>) -> Res<Vec<u8>> {
     if f == Fmt::Webp {
         let mut v = Vec::with_capacity(p.data.len());
         for c in p.data.chunks_exact(4) {
@@ -128,7 +211,11 @@ pub fn encode(p: &Pix, f: Fmt, q: f32) -> Res<Vec<u8>> {
             v.extend_from_slice(&[un(c[2]), un(c[1]), un(c[0]), c[3]]);
         }
         let mut out = vec![];
-        image::codecs::webp::WebPEncoder::new_lossless(&mut out).encode(&v, p.w, p.h, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
+        let mut e = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
+        if let Some(x) = exif {
+            let _ = image::ImageEncoder::set_exif_metadata(&mut e, x.to_vec());
+        }
+        e.encode(&v, p.w, p.h, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())?;
         return Ok(out);
     }
     unsafe {
@@ -141,11 +228,11 @@ pub fn encode(p: &Pix, f: Fmt, q: f32) -> Res<Vec<u8>> {
             Fmt::Tiff => GUID_ContainerFormatTiff,
             _ => GUID_ContainerFormatBmp,
         };
-        let en = w.CreateEncoder(&id, std::ptr::null()).map_err(|_| if f == Fmt::Heic { "HEIC kaydetmek için Windows'un HEIF/HEVC eklentileri gerekiyor".to_string() } else { "Kodlayıcı bulunamadı".into() })?;
+        let en = w.CreateEncoder(&id, std::ptr::null()).map_err(|_| if f == Fmt::Heic { tr("HEIC kaydetmek için Windows'un HEIF/HEVC eklentileri gerekiyor", "Saving as HEIC needs the Windows HEIF/HEVC extensions").to_string() } else { tr("Kodlayıcı bulunamadı", "Encoder not found").into() })?;
         en.Initialize(&st, WICBitmapEncoderNoCache).map_err(e2s)?;
         let (mut fr, mut bag) = (None, None);
         en.CreateNewFrame(&mut fr, &mut bag).map_err(e2s)?;
-        let fr = fr.ok_or("Kodlayıcı açılamadı")?;
+        let fr = fr.ok_or(tr("Kodlayıcı açılamadı", "The encoder couldn't be opened"))?;
         if let (true, Some(b)) = (f.lossy(), &bag) {
             let mut n: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
             let pb = PROPBAG2 { pstrName: PWSTR(n.as_mut_ptr()), ..Default::default() };
@@ -174,17 +261,22 @@ pub fn encode(p: &Pix, f: Fmt, q: f32) -> Res<Vec<u8>> {
     }
 }
 pub fn save(p: &Pix, dst: &Path, f: Fmt, q: f32) -> Res<()> {
-    crate::util::write_atomic(dst, &encode(p, f, q)?).map_err(|e| format!("Kaydedilemedi: {e}"))
+    crate::util::write_atomic(dst, &encode(p, f, q)?).map_err(|e| trf!("Kaydedilemedi: {e}", "Couldn't save: {e}"))
+}
+pub fn save_with(p: &Pix, dst: &crate::guvenli::Out, f: Fmt, q: f32, exif: Option<&[u8]>) -> Res<PathBuf> {
+    dst.write(&encode_with(p, f, q, exif)?).map_err(|e| trf!("Kaydedilemedi: {e}", "Couldn't save: {e}"))
 }
 /// Dosya boyutu hedefin altında kalan en yüksek kaliteyi arar; gerekirse ölçüyü de küçültür.
-pub fn jpeg_under(p: &Pix, limit: usize) -> Res<(Vec<u8>, f32, (u32, u32))> {
+/// `src`: çekim bilgileri bu dosyadan kopyaya geçer ve boyuta sayılır.
+pub fn jpeg_under(p: &Pix, limit: usize, src: Option<&Path>) -> Res<(Vec<u8>, f32, (u32, u32))> {
     let mut cur = Pix { w: p.w, h: p.h, data: p.data.clone(), opaque: p.opaque };
     loop {
         let (mut lo, mut hi) = (0.45f32, 0.97f32);
         let mut best = None;
+        let x = src.and_then(|s| carry_exif(s, cur.w, cur.h));
         for _ in 0..6 {
             let q = (lo + hi) / 2.0;
-            let v = encode(&cur, Fmt::Jpeg, q)?;
+            let v = encode_with(&cur, Fmt::Jpeg, q, x.as_deref())?;
             if v.len() <= limit {
                 best = Some((v, q, (cur.w, cur.h)));
                 lo = q;
@@ -196,7 +288,7 @@ pub fn jpeg_under(p: &Pix, limit: usize) -> Res<(Vec<u8>, f32, (u32, u32))> {
             return Ok(b);
         }
         if cur.w.min(cur.h) < 64 {
-            return Err("Bu boyuta küçültülemiyor".into());
+            return Err(tr("Bu boyuta küçültülemiyor", "It can't be reduced to this size").into());
         }
         cur = shrink(&cur, cur.w * 4 / 5, cur.h * 4 / 5);
     }
@@ -229,9 +321,23 @@ pub fn ico(p: &Pix) -> Res<Vec<u8>> {
 
 // ---------------------------------------------------------------- kayıpsız işlemler
 
+/// Sıkıştırılmış taramanın bittiği yer: verinin içindeki FF 00 ve yeniden başlatma işaretleri atlanır.
+fn scan_end(b: &[u8], mut i: usize) -> usize {
+    while i + 1 < b.len() {
+        if b[i] == 0xFF && !matches!(b[i + 1], 0 | 0xFF | 0xD0..=0xD7) {
+            return i;
+        }
+        i += 1;
+    }
+    b.len()
+}
+/// Yalnızca yön etiketi taşıyan EXIF (TIFF başlığından itibaren).
+fn turn_exif(o: u8) -> Vec<u8> {
+    exif_seg(o)[10..].to_vec()
+}
 /// JPEG bölümlerini gezer: (işaret, bölüm başlangıcı, bölüm sonu). SOS'ta durur.
 fn segments(b: &[u8]) -> Res<(Vec<(u8, usize, usize)>, usize)> {
-    let bad = || "JPEG yapısı bozuk".to_string();
+    let bad = || tr("JPEG yapısı bozuk", "The JPEG structure is damaged").to_string();
     if !b.starts_with(&[0xFF, 0xD8]) {
         return Err(bad());
     }
@@ -289,7 +395,7 @@ pub fn jpeg_set_orientation(b: &[u8], o: u8) -> Res<Vec<u8>> {
                 }
             }
             // EXIF var ama yön etiketi yok: diğer bilgileri kaybetmemek için dokunma.
-            return Err("Bu dosyanın EXIF bölümünde yön etiketi yok; döndürülmüş kopyayı dışa aktarabilirsiniz".into());
+            return Err(tr("Bu dosyanın EXIF bölümünde yön etiketi yok; döndürülmüş kopyayı dışa aktarabilirsiniz", "This file's EXIF section has no orientation tag; you can export a rotated copy").into());
         }
     }
     // JFIF (APP0) varsa ondan hemen sonra ekle.
@@ -314,62 +420,167 @@ pub fn compose_orientation(cur: u8, rot: u8, fh: bool, fv: bool) -> u8 {
 }
 /// Konum, kamera, düzenleme geçmişi gibi kişisel bilgileri siler. Pikseller aynen kalır.
 pub fn strip_metadata(b: &[u8]) -> Res<Vec<u8>> {
+    // Temizlenen görüntü yan yatmasın diye yalnızca yön bilgisi yeniden yazılır.
+    let turn = |b: &[u8]| crate::decode::read_exif(b).map_or(1, |e| crate::decode::exif_orient(&e));
     if b.starts_with(&[0xFF, 0xD8]) {
-        let o = crate::decode::read_exif(b).map(|e| crate::decode::exif_orient(&e)).unwrap_or(1);
+        let o = turn(b);
         let (segs, sos) = segments(b)?;
         let mut out = b[..2].to_vec();
         if o > 1 {
-            out.extend(exif_seg(o)); // görüntü yan yatmasın
+            out.extend(exif_seg(o));
         }
+        let keep = |m: u8, d: &[u8]| match m {
+            0xE0 => !d.starts_with(b"JFXX"), // ikinci küçük resim
+            0xE2 => d.starts_with(b"ICC_PROFILE"),
+            0xE1 | 0xE3..=0xED | 0xEF | 0xFE => false,
+            _ => true,
+        };
         for (m, s, e) in segs {
-            let icc = m == 0xE2 && b[s + 4..e].starts_with(b"ICC_PROFILE");
-            let keep = !(0xE1..=0xEF).contains(&m) && m != 0xFE || icc || m == 0xEE;
-            if keep {
+            if keep(m, &b[s + 4..e]) {
                 out.extend_from_slice(&b[s..e]);
             }
         }
-        out.extend_from_slice(&b[sos..]);
+        // Aşamalı dosyalarda birden çok tarama vardır. Görüntü bitince durulur: arkasına eklenen ikinci görüntü,
+        // video ya da telefonun kendi kaydı konum taşıyabilir.
+        let mut i = sos;
+        while i + 1 < b.len() {
+            let m = b[i + 1];
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            if m == 0xD9 {
+                out.extend([0xFF, 0xD9]);
+                break;
+            }
+            let e = b.get(i + 2..i + 4).map(|l| i + 2 + u16::from_be_bytes([l[0], l[1]]) as usize).filter(|e| *e >= i + 4 && *e <= b.len()).ok_or(tr("JPEG yapısı bozuk", "The JPEG structure is damaged"))?;
+            let n = if m == 0xDA { scan_end(b, e) } else { e };
+            if keep(m, &b[i + 4..e]) {
+                out.extend_from_slice(&b[i..n]);
+            }
+            i = if m == 0xDA { n } else { scan_end(b, n) };
+        }
         return Ok(out);
     }
     if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let o = turn(b);
         let mut out = b[..8].to_vec();
         let mut i = 8;
         while i + 12 <= b.len() {
             let l = u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
-            let e = i.checked_add(12 + l).filter(|e| *e <= b.len()).ok_or("PNG yapısı bozuk")?;
-            if !matches!(&b[i + 4..i + 8], b"tEXt" | b"zTXt" | b"iTXt" | b"eXIf" | b"tIME") {
+            let e = i.checked_add(12 + l).filter(|e| *e <= b.len()).ok_or(tr("PNG yapısı bozuk", "The PNG structure is damaged"))?;
+            let id = &b[i + 4..i + 8];
+            // Zorunlu parçalar ile görünümü etkileyenler kalır; tanınmayan her ek bilgi gider.
+            if id[0].is_ascii_uppercase() || matches!(id, b"tRNS" | b"cHRM" | b"gAMA" | b"iCCP" | b"sBIT" | b"sRGB" | b"cICP" | b"mDCV" | b"cLLI" | b"bKGD" | b"hIST" | b"pHYs" | b"sPLT" | b"acTL" | b"fcTL" | b"fdAT") {
                 out.extend_from_slice(&b[i..e]);
+            }
+            if id == b"IHDR" && o > 1 {
+                let d = [&b"eXIf"[..], &turn_exif(o)].concat();
+                let mut c = flate2::Crc::new();
+                c.update(&d);
+                out.extend((d.len() as u32 - 4).to_be_bytes());
+                out.extend(&d);
+                out.extend(c.sum().to_be_bytes());
+            }
+            if id == b"IEND" {
+                break; // arkasına eklenen veri alınmaz
             }
             i = e;
         }
         return Ok(out);
     }
     if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") {
-        let mut out = b[..12].to_vec();
+        let o = turn(b);
+        // Dosyanın kendi söylediği boydan sonrası eklentidir.
+        let b = &b[..b.len().min(u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize + 8)];
+        let (mut out, mut wide) = (b[..12].to_vec(), false);
         let mut i = 12;
         while i + 8 <= b.len() {
             let l = u32::from_le_bytes(b[i + 4..i + 8].try_into().unwrap()) as usize;
-            let e = i.checked_add(8 + l + (l & 1)).filter(|e| *e <= b.len()).ok_or("WebP yapısı bozuk")?;
+            let e = i.checked_add(8 + l + (l & 1)).filter(|e| *e <= b.len()).ok_or(tr("WebP yapısı bozuk", "The WebP structure is damaged"))?;
             let id = &b[i..i + 4];
-            if id != b"EXIF" && id != b"XMP " {
+            if matches!(id, b"VP8X" | b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP") {
                 let at = out.len();
                 out.extend_from_slice(&b[i..e]);
                 if id == b"VP8X" {
+                    wide = true;
                     out[at + 8] &= !0x0C; // EXIF ve XMP bayrakları
+                    out[at + 8] |= if o > 1 { 8 } else { 0 };
                 }
             }
             i = e;
+        }
+        if wide && o > 1 {
+            let d = turn_exif(o);
+            out.extend(b"EXIF");
+            out.extend((d.len() as u32).to_le_bytes());
+            out.extend(&d);
         }
         let n = (out.len() - 8) as u32;
         out[4..8].copy_from_slice(&n.to_le_bytes());
         return Ok(out);
     }
-    Err("Bu biçimde bilgi temizleme desteklenmiyor".into())
+    Err(tr("Bu biçimde bilgi temizleme desteklenmiyor", "Removing info isn't supported for this format").into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Çekim bilgileri üç biçimde de kopyaya geçer; yön ve ölçü yenilenir, yapı bilgileri geçmez.
+    #[test]
+    fn exif_travels_with_the_copy() {
+        use exif::{Field, In, Rational, Tag, Value};
+        let fl = |tag, value| Field { tag, ifd_num: In::PRIMARY, value };
+        let v = [
+            fl(Tag::Model, Value::Ascii(vec![b"Deneme 5".to_vec()])),
+            fl(Tag::Orientation, Value::Short(vec![6])),
+            fl(Tag::FNumber, Value::Rational(vec![Rational { num: 28, denom: 10 }])),
+            fl(Tag::MakerNote, Value::Undefined(vec![1; 100], 0)),
+            fl(Tag::PixelXDimension, Value::Long(vec![9999])),
+            fl(Tag::GPSLatitudeRef, Value::Ascii(vec![b"N".to_vec()])),
+        ];
+        let mut w = exif::experimental::Writer::new();
+        v.iter().for_each(|f| w.push_field(f));
+        let mut o = std::io::Cursor::new(vec![]);
+        w.write(&mut o, true).unwrap();
+        let raw = o.into_inner();
+        let e = exif::Reader::new().read_raw(raw.clone()).unwrap();
+        let x = rebuild_exif(&e, 8, 4).unwrap();
+        let p = Pix { w: 8, h: 4, data: vec![200; 8 * 4 * 4], opaque: true };
+        for f in [Fmt::Jpeg, Fmt::Png, Fmt::Webp] {
+            let b = encode_with(&p, f, 0.9, Some(&x)).unwrap();
+            let e = crate::decode::read_exif(&b).unwrap_or_else(|| panic!("{f:?}"));
+            let s = |t| e.get_field(t, In::PRIMARY).map(|f| f.display_value().to_string());
+            assert_eq!((s(Tag::Model).unwrap().as_str(), s(Tag::FNumber).unwrap().as_str()), ("\"Deneme 5\"", "2.8"), "{f:?}");
+            assert_eq!((crate::decode::exif_orient(&e), s(Tag::PixelXDimension).as_deref(), s(Tag::MakerNote)), (1, Some("8"), None), "{f:?}");
+            assert!(s(Tag::GPSLatitudeRef).is_some());
+            // Görüntü hâlâ açılıyor
+            assert!(image::load_from_memory(&b).is_ok(), "{f:?}");
+        }
+        // Dosyadan dosyaya: dışa aktarmanın, toplu işin ve boyut küçültmenin izlediği yol
+        let d = std::env::temp_dir().join(format!("better-exif-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let src = d.join("kaynak.jpg");
+        let turned = [&[0xFF, 0xD8, 0xFF, 0xE1][..], &(raw.len() as u16 + 8).to_be_bytes(), b"Exif\0\0", &raw, &encode(&p, Fmt::Jpeg, 0.9).unwrap()[2..]].concat();
+        std::fs::write(&src, turned).unwrap();
+        let tall = crate::decode::decode(&crate::decode::Req::full(&src)).unwrap().pix;
+        assert_eq!((tall.w, tall.h), (4, 8)); // yön uygulandı
+        let model = |b: &[u8]| {
+            let e = crate::decode::read_exif(b).expect("çekim bilgisi yok");
+            (e.get_field(Tag::Model, In::PRIMARY).map(|f| f.display_value().to_string()), crate::decode::exif_orient(&e))
+        };
+        for f in [Fmt::Jpeg, Fmt::Png, Fmt::Webp] {
+            let x = carry_exif(&src, tall.w, tall.h);
+            let to = save_with(&tall, &crate::guvenli::Out::beside(&src, "-kopya", f.ext()), f, 0.9, x.as_deref()).unwrap();
+            assert_eq!(model(&std::fs::read(&to).unwrap()), (Some("\"Deneme 5\"".into()), 1), "{f:?}");
+            let back = crate::decode::decode(&crate::decode::Req::full(&to)).unwrap().pix;
+            assert_eq!((back.w, back.h), (4, 8), "{f:?}: kopya yan dönmemeli");
+        }
+        let (small, ..) = jpeg_under(&tall, 2000, Some(&src)).unwrap();
+        assert!(small.len() <= 2000);
+        assert_eq!(model(&small).0.as_deref(), Some("\"Deneme 5\""));
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]
     fn orientation_composes() {
         assert_eq!(compose_orientation(1, 1, false, false), 6);
@@ -381,8 +592,8 @@ mod tests {
             for rot in 0..4 {
                 for f in [(false, false), (true, false), (false, true), (true, true)] {
                     let src = || Pix { w: 3, h: 2, data: (0..24).collect(), opaque: true };
-                    let a = transform(orient(src(), o), rot, f.0, f.1);
-                    let b = orient(src(), compose_orientation(o, rot, f.0, f.1));
+                    let a = transform(orient(src(), o).unwrap(), rot, f.0, f.1).unwrap();
+                    let b = orient(src(), compose_orientation(o, rot, f.0, f.1)).unwrap();
                     assert_eq!((a.w, a.h, &a.data), (b.w, b.h, &b.data), "{o} {rot} {f:?}");
                 }
             }
@@ -400,7 +611,57 @@ mod tests {
         assert_eq!(crate::decode::read_exif(&s).map(|e| crate::decode::exif_orient(&e)), Some(6));
         let tail = |v: &[u8]| v[segments(v).unwrap().1..].to_vec();
         assert_eq!(tail(&j), tail(&s));
-        assert!(jpeg_under(&p, 800).unwrap().0.len() <= 800);
+        assert!(jpeg_under(&p, 800, None).unwrap().0.len() <= 800);
+    }
+    /// Görüntünün arkasına eklenen veri (ikinci görüntü, video) ve taramalar arasındaki yorumlar da gider; aşamalı dosya bütün kalır.
+    #[test]
+    fn jpeg_tail_is_removed() {
+        let p = Pix { w: 32, h: 16, data: (0..32 * 16).flat_map(|i| [i as u8, 100, 200, 255]).collect(), opaque: true };
+        let j = encode(&p, Fmt::Jpeg, 0.9).unwrap();
+        let second = [&j[..2], &exif_seg(6), b"\xff\xfe\0\x0fGPS 41.0 29.0", &j[2..]].concat();
+        for tail in [second, b"\0\0\0\x18ftypmp42 GPS 41.0 29.0".to_vec(), b"GPS 41.0 29.0".to_vec()] {
+            let s = strip_metadata(&[&j[..], &tail].concat()).unwrap();
+            assert!(!s.windows(3).any(|w| w == b"GPS"));
+            assert_eq!(s[s.len() - 2..], [0xFF, 0xD9]);
+            assert_eq!(image::load_from_memory(&s).unwrap().into_rgb8(), image::load_from_memory(&j).unwrap().into_rgb8());
+        }
+        // Aşamalı JPEG: birden çok tarama, arada yorum
+        let scan = |a: u8, b: u8, d: u8| [&b"\xff\xda\0\x08\x01\x01\0"[..], &[a, b, 0, d]].concat();
+        let table = |k: u8, v: u8| [&b"\xff\xc4\0\x14"[..], &[k, 1], &[0; 15], &[v]].concat();
+        let j = [&b"\xff\xd8\xff\xdb\0\x43\0"[..], &[16; 64], b"\xff\xc2\0\x0b\x08\0\x08\0\x08\x01\x01\x11\0", &table(0, 5), &scan(0, 0, 0x53), &table(16, 0), &scan(1, 5, 0x7f), &scan(6, 63, 0x7f), b"\xff\xd9"].concat();
+        let j = &j[..];
+        let sos: Vec<usize> = j.windows(2).enumerate().filter(|(_, w)| *w == [0xFF, 0xDA]).map(|w| w.0).collect();
+        assert!(sos.len() > 2);
+        let k = [&j[..sos[1]], b"\xff\xfe\0\x0fGPS 41.0 29.0", &j[sos[1]..], b"GPS"].concat();
+        let s = strip_metadata(&k).unwrap();
+        assert!(!s.windows(3).any(|w| w == b"GPS"));
+        assert_eq!(image::load_from_memory(&s).unwrap().into_rgb8(), image::load_from_memory(j).unwrap().into_rgb8());
+        // Sonu eksik dosya da sonsuza dek dönmez
+        assert!(strip_metadata(&j[..j.len() - 3]).is_ok());
+    }
+    /// PNG ve WebP kopyası yan yatmaz; başka hiçbir bilgi kalmaz.
+    #[test]
+    fn stripped_copies_keep_their_direction() {
+        let p = Pix { w: 8, h: 4, data: vec![200; 8 * 4 * 4], opaque: true };
+        let mut w = exif::experimental::Writer::new();
+        let f = [
+            exif::Field { tag: exif::Tag::Model, ifd_num: exif::In::PRIMARY, value: exif::Value::Ascii(vec![b"GIZLI".to_vec()]) },
+            exif::Field { tag: exif::Tag::Orientation, ifd_num: exif::In::PRIMARY, value: exif::Value::Short(vec![6]) },
+        ];
+        f.iter().for_each(|x| w.push_field(x));
+        let mut x = std::io::Cursor::new(vec![]);
+        w.write(&mut x, false).unwrap();
+        for f in [Fmt::Jpeg, Fmt::Png, Fmt::Webp] {
+            let b = [encode_with(&p, f, 0.9, Some(x.get_ref())).unwrap(), b"GIZLI ek".to_vec()].concat();
+            let s = strip_metadata(&b).unwrap();
+            let e = crate::decode::read_exif(&s).unwrap_or_else(|| panic!("{f:?}"));
+            assert_eq!((crate::decode::exif_orient(&e), e.fields().count()), (6, 1), "{f:?}");
+            assert!(!s.windows(5).any(|w| w == b"GIZLI"), "{f:?}");
+            assert!(image::load_from_memory(&s).is_ok(), "{f:?}");
+            // Yönü olmayan dosyaya bilgi eklenmez
+            let s = strip_metadata(&encode(&p, f, 0.9).unwrap()).unwrap();
+            assert!(crate::decode::read_exif(&s).is_none(), "{f:?}");
+        }
     }
     #[test]
     fn png_alpha_and_ico() {

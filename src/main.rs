@@ -1,30 +1,54 @@
 //! Better: hızlı fotoğraf ve video görüntüleyici.
 //! Pencere, ileti döngüsü ve açılış sırası.
 #![windows_subsystem = "windows"]
+mod album;
 mod app;
+mod benzer;
+mod arsiv;
+mod audio;
 mod ayar;
+mod cizim;
+mod cizimui;
 mod decode;
 #[cfg(feature = "arac")]
 mod dev;
+mod dil;
+mod dosya;
+mod erisim;
+mod duzelt;
+mod duzen;
 mod export;
 mod formats;
 mod gfx;
+mod guncel;
+mod guvenli;
 mod home;
 mod icons;
+mod isaret;
+mod studyo;
 mod items;
 mod kur;
 mod library;
 mod loader;
 mod meta;
+mod metafile;
 mod mpv;
+mod muzik;
 mod net;
 mod pad;
 mod pdf;
+mod png_hizli;
 mod player;
+#[cfg(test)]
+mod ornekler;
 mod playlist;
 mod shell;
+mod sinir;
+mod smtc;
 mod ui;
 mod util;
+mod xcf;
+mod yazdir;
 
 use app::*;
 use loader::*;
@@ -98,6 +122,25 @@ fn paint() {
         None => {}
     }
 }
+/// Yeniden açılma kaydı (`saniye:sayı`): aygıt bir dakika içinde üçten çok kaybolursa sürücü bozuktur, döngüye girilmez.
+fn reopen_mark(last: Option<&str>, now: u64) -> Option<String> {
+    let (t, n) = last.and_then(|s| s.split_once(':')).and_then(|(t, n)| Some((t.parse::<u64>().ok()?, n.parse::<u32>().ok()?))).unwrap_or((0, 0));
+    match n {
+        _ if now.abs_diff(t) > 60 => Some(format!("{now}:1")),
+        0..=2 => Some(format!("{t}:{}", n + 1)),
+        _ => None,
+    }
+}
+/// Süreç birazdan bitecek: oynatma ve işler durur, yarım dosyalar silinir, biten taşımaların puanı ve geçmişi yazılır.
+/// Video motoru burada kapatılmaz; ekran sürücüsü yanıt vermiyorsa o adım takılabilir.
+fn wind_up() {
+    app(|a| a.p.stop());
+    guvenli::finish();
+    app(|a| {
+        a.p.tidy();
+        a.last_moves();
+    });
+}
 /// Ekran kartı aygıtı kaybolduğunda (sürücü güncellemesi) program kendini aynı dosyayla yeniden açar.
 fn restart() {
     let arg = app(|a| {
@@ -105,18 +148,23 @@ fn restart() {
         a.item().map(|i| i.key())
     })
     .flatten();
-    if std::env::var_os("BETTER_YENIDEN").is_none() {
-        if let Ok(e) = std::env::current_exe() {
-            let _ = std::process::Command::new(e).args(arg).env("BETTER_YENIDEN", "1").spawn();
-        }
+    wind_up();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    match (reopen_mark(std::env::var("BETTER_YENIDEN").ok().as_deref(), now), std::env::current_exe()) {
+        (Some(m), Ok(e)) => drop(std::process::Command::new(e).args(arg).env("BETTER_YENIDEN", m).spawn()),
+        _ if util::hidden() => {}
+        _ => unsafe {
+            let t = util::wide(dil::tr("Ekran kartı art arda yanıt vermedi, Better kapanıyor.\n\nEkran kartı sürücüsünü güncelleyip yeniden deneyin.", "The graphics card stopped responding several times, so Better is closing.\n\nUpdate the graphics driver and try again."));
+            MessageBoxW(None, util::pcw(&t), w!("Better"), MB_ICONERROR);
+        },
     }
-    std::process::exit(0);
+    guvenli::quit(0);
 }
 fn cursor(a: &App) {
     let hide = a.chrome <= 0.01 && a.moved.elapsed() > Duration::from_millis(2100) && (a.full || a.video);
     let id = if hide {
         None
-    } else if a.picking {
+    } else if a.picking || a.brush() != studyo::Brush::None && a.hit(a.mouse).is_some_and(|h| h.act == Act::Canvas) {
         Some(IDC_CROSS)
     } else if a.crop.is_some() && a.hit(a.mouse).is_some_and(|h| h.act == Act::Canvas) {
         let e = if let Drag::Crop { edge, .. } = a.drag { edge } else { a.crop_hit(a.mouse) };
@@ -173,6 +221,17 @@ fn toggle_full(h: HWND) {
 }
 /// Uygulamanın istediği pencere işlemleri, durum serbestken yapılır.
 fn wants(h: HWND) {
+    if app(|a| std::mem::take(&mut a.shy) != a.quit_after) == Some(true) {
+        let on = app(|a| {
+            a.shy = a.quit_after;
+            a.shy
+        });
+        unsafe {
+            let _ = ShowWindow(h, if on == Some(true) { SW_HIDE } else { SW_SHOWNOACTIVATE });
+        }
+    } else {
+        app(|a| a.shy = a.quit_after);
+    }
     let Some((q, mi, ma, fu)) = app(|a| (a.quit, std::mem::take(&mut a.want_min), std::mem::take(&mut a.want_max), std::mem::take(&mut a.want_full))) else { return };
     unsafe {
         if q {
@@ -192,6 +251,46 @@ fn pt(l: LPARAM) -> (i32, i32) {
 fn dip(p: (i32, i32), a: &App) -> (f32, f32) {
     (p.0 as f32 / a.g.scale, p.1 as f32 / a.g.scale)
 }
+/// Kalem iletisi. Ele alındıysa Windows ayrıca fare iletisi üretmez.
+fn pen(h: HWND, m: u32, wp: WPARAM, a: &mut App) -> bool {
+    use windows::Win32::UI::Input::Pointer::*;
+    let id = wp.0 as u32 & 0xFFFF;
+    let mut kind = POINTER_INPUT_TYPE::default();
+    if !(a.drawing() || a.dr.pen.is_some()) || unsafe { GetPointerType(id, &mut kind) }.is_err() || kind != PT_PEN {
+        return false;
+    }
+    // İki ileti arasında kaçan ara noktalar da alınır; hızlı çizgi köşeli olmaz.
+    let mut v = [POINTER_PEN_INFO::default(); 64];
+    let mut n = v.len() as u32;
+    if unsafe { GetPointerPenInfoHistory(id, &mut n, Some(v.as_mut_ptr())) }.is_err() || n == 0 {
+        return false;
+    }
+    // Yandaki düğme sağ tıklamadır; onu Windows çevirir.
+    if v[0].penFlags & PEN_FLAG_BARREL != 0 && a.dr.pen.is_none() {
+        return false;
+    }
+    a.mods = unsafe { (GetKeyState(VK_CONTROL.0 as i32) < 0, GetKeyState(VK_SHIFT.0 as i32) < 0) };
+    let last = if m == WM_POINTERUPDATE { (n as usize).min(v.len()) } else { 1 };
+    // Geçmiş yeniden eskiye sıralıdır.
+    for q in v[..last].iter().rev() {
+        let mut p = q.pointerInfo.ptPixelLocation;
+        let _ = unsafe { ScreenToClient(h, &mut p) };
+        let (x, y) = dip((p.x, p.y), a);
+        let force = if q.penMask & PEN_MASK_PRESSURE != 0 { q.pressure as f32 / 1024.0 } else { cizim::REST };
+        if m != WM_POINTERUP && q.pointerInfo.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 != 0 {
+            a.dr.pen = Some((force.clamp(0.0, 1.0), q.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0));
+        }
+        match m {
+            WM_POINTERDOWN => a.mouse_down(x, y),
+            WM_POINTERUP => {
+                a.mouse_up(x, y);
+                a.dr.pen = None;
+            }
+            _ => a.mouse_move(x, y),
+        }
+    }
+    true
+}
 fn client(h: HWND, l: LPARAM) -> (i32, i32) {
     let (x, y) = pt(l);
     let mut p = POINT { x, y };
@@ -206,7 +305,7 @@ fn down(k: VIRTUAL_KEY) -> bool {
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let r = handle(h, m, wp, lp);
-    if matches!(m, WM_LBUTTONUP | WM_KEYDOWN | WM_NCLBUTTONUP | WM_LBUTTONDBLCLK | WM_APPCOMMAND) || m == pad::WM_PAD {
+    if matches!(m, WM_LBUTTONUP | WM_KEYDOWN | WM_NCLBUTTONUP | WM_LBUTTONDBLCLK | WM_APPCOMMAND | WM_CLOSE) || m == pad::WM_PAD {
         wants(h);
     }
     r.unwrap_or_else(|| DefWindowProcW(h, m, wp, lp))
@@ -300,6 +399,21 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             });
             dirty();
         }
+        // Pencere başka çözünürlükte bir ekrana geçti ya da ekranın çözünürlüğü değişti.
+        WM_MOVE | WM_DISPLAYCHANGE => {
+            let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+            app(|a| {
+                a.set_mon(monitor_size(h));
+                if a.mon_at != mon || m == WM_DISPLAYCHANGE {
+                    a.mon_at = mon;
+                    a.ask_profile();
+                }
+            });
+        }
+        // Başka pencereye geçilirken yazılır: program çökse de ayarlar kaybolmaz.
+        WM_ACTIVATEAPP if wp.0 == 0 => {
+            app(|a| a.told &= a.st.save().is_err()); // yazılamazsa çıkışta yeniden denenir
+        }
         WM_NCACTIVATE => return Some(LRESULT(1)), // klasik kenarlık çizilmesin
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_PAINT => {
@@ -368,9 +482,19 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             return ok;
         }
+        // Basınçlı kalem: çizim bölümünde kalemi doğrudan okuruz; başka yerde Windows fareye çevirir.
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP => {
+            if app(|a| pen(h, m, wp, a)).unwrap_or(false) {
+                dirty();
+                return ok;
+            }
+        }
         WM_MOUSEMOVE => {
             app(|a| {
                 let q = dip(pt(lp), a);
+                if a.drag == Drag::Draw {
+                    a.mods.1 = wp.0 & 4 != 0;
+                }
                 a.mouse_move(q.0, q.1)
             });
             let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -382,6 +506,7 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             SetCapture(h);
             app(|a| {
                 let q = dip(pt(lp), a);
+                a.mods = (wp.0 & 8 != 0, wp.0 & 4 != 0);
                 if m == WM_LBUTTONDOWN { a.mouse_down(q.0, q.1) } else { a.double(q.0, q.1) }
             });
             dirty();
@@ -447,10 +572,11 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_KEYDOWN => {
             app(|a| {
                 let before = (a.screen, a.url.is_some());
+                let foc = a.kf.is_some();
                 a.moved_by_key();
                 a.key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT));
                 // Ekranı değiştiren tuşun harfi arama kutusuna düşmesin.
-                EAT.with(|e| e.set(before != (a.screen, a.url.is_some())));
+                EAT.with(|e| e.set(before != (a.screen, a.url.is_some()) || foc && matches!(wp.0, 0x0D | 0x20) || wp.0 == 0x09));
             });
             dirty();
             return ok;
@@ -479,7 +605,7 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 1 => Act::Back,
                 _ => return None,
             };
-            app(|x| x.act(a));
+            app(|x| x.media_key(0, a));
             dirty();
             return Some(LRESULT(1));
         }
@@ -503,15 +629,53 @@ unsafe fn handle(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             app(|a| cursor(a));
             return Some(LRESULT(1));
         }
-        WM_SETTINGCHANGE => {
+        WM_GETOBJECT => {
+            let l = erisim::object(h, wp, lp);
+            if l.is_some() {
+                dirty();
+            }
+            return l;
+        }
+        erisim::WM_ERISIM => {
+            app(|a| a.erisim(wp.0 as i32, lp.0));
+            wants(h);
+            dirty();
+            return ok;
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
             app(|a| a.apply_theme());
             dirty();
         }
+        // Sınama: gizli pencereye adıyla komut verir (fare ve klavye kullanılmaz).
+        #[cfg(feature = "arac")]
+        WM_COPYDATA => {
+            let d = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+            let s = String::from_utf8_lossy(std::slice::from_raw_parts(d.lpData as *const u8, d.cbData as usize)).into_owned();
+            let r = app(|a| a.test_command(&s)).unwrap_or(-1);
+            dirty();
+            wants(h);
+            return Some(LRESULT(r));
+        }
         WM_CLOSE => {
-            let _ = DestroyWindow(h);
+            app(|a| a.try_quit());
+            dirty();
+            return ok;
+        }
+        // Bilgisayar kapanırken süren dönüştürme sessizce kesilmesin; Windows nedeni gösterir.
+        WM_QUERYENDSESSION => {
+            let busy = app(|a| !a.jobs.is_empty()) == Some(true);
+            if busy {
+                let _ = windows::Win32::System::Shutdown::ShutdownBlockReasonCreate(h, if crate::dil::en() { w!("A file is being converted or saved") } else { w!("Bir dosya dönüştürülüyor ya da kaydediliyor") });
+            }
+            return Some(LRESULT(!busy as isize));
+        }
+        WM_ENDSESSION if wp.0 != 0 => {
+            app(|a| a.closing());
+            wind_up();
             return ok;
         }
         WM_DESTROY => {
+            erisim::gone(h);
             HWND_UI.store(0, Ordering::Release);
             let full = PLACE.with(|c| c.take());
             app(|a| {
@@ -539,17 +703,27 @@ fn main() {
     if dev::run() {
         return;
     }
+    // Sınama derlemesi, yanlış yazılmış bir komutla bile ekranda pencere açmaz ve gerçek ayarlara yazmaz.
+    #[cfg(feature = "arac")]
+    if ["BETTER_ARKADA", "BETTER_AYAR", "BETTER_KITAPLIK", "BETTER_KAYIT"].iter().any(|k| std::env::var_os(k).is_none()) {
+        eprintln!("Bilinmeyen komut. Pencere için BETTER_ARKADA, BETTER_AYAR, BETTER_KITAPLIK ve BETTER_KAYIT gerekir.");
+        std::process::exit(2);
+    }
     if kur::run() {
         return;
     }
     if std::env::var_os("BETTER_OLCUM").is_none() {
         std::panic::set_hook(Box::new(|_| {})); // bozuk dosyalar arka planda yakalanır
     }
-    let files: Vec<String> = std::env::args().skip(1).collect();
+    // Göreli yollar çözüldükten sonra çalışma klasörü Windows'un kendi klasörüne alınır: açılan dosyanın
+    // klasöründen kitaplık ya da program yüklenmez, o klasör silinebilir ve disk çıkarılabilir kalır.
+    let files: Vec<String> = std::env::args().skip(1).map(|a| if items::is_url(&a) { a } else { std::path::absolute(&a).map_or(a, |p| p.to_string_lossy().into_owned()) }).collect();
+    shell::safe_folder();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = windows::Win32::System::Ole::OleInitialize(None);
         let st = util::Settings::load();
+        dil::set(st.num("dil", 0.0) as u8);
         let num = |k: &str| st.num(k, -1.0) as i32;
         // Son konum hâlâ bir ekrandaysa oraya, değilse imlecin bulunduğu ekrana.
         let mut c = POINT::default();
@@ -573,14 +747,14 @@ fn main() {
         let (stx, rx) = std::sync::mpsc::channel();
         let tx = Tx(stx);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let pool = Pool::new((cores - 1).clamp(2, 6), false);
-        let first = files.first().filter(|_| files.len() == 1).map(PathBuf::from).and_then(|p| std::path::absolute(p).ok()).filter(|p| p.is_file() && formats::kind_of(p).is_image());
+        let pool = Pool::images(cores);
+        let first = files.first().filter(|_| files.len() == 1).map(PathBuf::from).and_then(|p| std::path::absolute(p).ok()).filter(|p| p.is_file() && formats::kind_at(p).is_image());
         let early = first.map(|p| decode::Req { max: Some(size), ..decode::Req::open(&p) });
         if let Some(rq) = early.clone() {
             let (tx, tag) = (tx.clone(), hash(&rq));
             pool.push(1000, tag, move || {
                 let r = load(&rq);
-                tx.send(Msg::Image(rq, r));
+                tx.send(Msg::Image(rq, 0, r));
             });
         }
         std::thread::spawn(|| {
@@ -612,7 +786,7 @@ fn main() {
             (x, y) = (util::OFF, util::OFF);
             ex |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         }
-        let hwnd = CreateWindowExW(ex, w!("BetterPencere"), w!("Better"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, inst, None).expect("Pencere açılamadı");
+        let hwnd = CreateWindowExW(ex, w!("BetterPencere"), w!("Better"), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, inst, None).expect("CreateWindowExW");
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
         let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 });
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as *const _, 4);
@@ -625,7 +799,7 @@ fn main() {
         let g = match gfx::Gfx::new(hwnd, (rc.right).max(1) as u32, (rc.bottom).max(1) as u32, GetDpiForWindow(hwnd) as f32 / 96.0, dark) {
             Ok(g) => g,
             Err(e) => {
-                let t = util::wide(&format!("Ekran kartı başlatılamadı.\n\n{}", e.message()));
+                let t = util::wide(&crate::trf!("Ekran kartı başlatılamadı.\n\n{}", "The graphics card couldn't be started.\n\n{}", e.message()));
                 MessageBoxW(hwnd, util::pcw(&t), w!("Better"), MB_ICONERROR);
                 return;
             }
@@ -652,6 +826,7 @@ fn main() {
             }
         }
         a.drain();
+        a.update_startup();
         APP.with(|c| *c.borrow_mut() = Some(a));
         paint();
         let _ = ShowWindow(hwnd, if util::hidden() { SW_SHOWNOACTIVATE } else if big { SW_SHOWMAXIMIZED } else { SW_SHOW });
@@ -661,16 +836,32 @@ fn main() {
         log(t0, &format!("pencere görünür, görüntü hazır: {}", app(|a| a.cur().is_some()).unwrap_or(false)));
         // Kayıt, ilk görüntü ekrana geldikten sonra arka planda yapılır; açılışı yavaşlatmaz.
         std::thread::spawn(shell::ensure_registered);
+        app(|a| {
+            a.mon_at = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+            a.ask_profile();
+        });
         pad::start();
         run(hwnd, t0);
     }
-    APP.with(|a| {
-        if let Some(mut a) = a.borrow_mut().take() {
+    APP.with(|a| match a.borrow_mut().take() {
+        Some(mut a) => {
             // mpv kapanışı pencere kapandıktan sonra; kullanıcı beklemez.
             a.p.mpv.take();
+            a.p.tidy();
+            guvenli::finish();
+            a.last_moves();
         }
+        None => guvenli::finish(),
     });
-    std::process::exit(0);
+    guvenli::quit(0);
+}
+
+fn monitor_size(h: HWND) -> (u32, u32) {
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
+        ((mi.rcMonitor.right - mi.rcMonitor.left).max(640) as u32, (mi.rcMonitor.bottom - mi.rcMonitor.top).max(480) as u32)
+    }
 }
 
 fn run(hwnd: HWND, t0: Instant) {
@@ -717,5 +908,23 @@ fn run(hwnd: HWND, t0: Instant) {
                 dirty();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Aygıt kaybında program geri gelir, ama art arda kayıplarda durur; bir dakika sorunsuz çalışınca hak yenilenir.
+    #[test]
+    fn device_loss_never_loops() {
+        let go = |last: Option<&str>, now| super::reopen_mark(last, now);
+        let mut m = go(None, 1000);
+        for want in ["1000:1", "1000:2", "1000:3"] {
+            assert_eq!(m.as_deref(), Some(want));
+            m = go(m.as_deref(), 1010);
+        }
+        assert_eq!(m, None);
+        assert_eq!(go(Some("1000:3"), 1061).as_deref(), Some("1061:1"));
+        assert_eq!(go(Some("5000:3"), 1000).as_deref(), Some("1000:1")); // saat geri alınmış
+        assert_eq!(go(Some("bozuk"), 1000).as_deref(), Some("1000:1"));
     }
 }

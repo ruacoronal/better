@@ -1,0 +1,2 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300"><defs><linearGradient id="g" x2="1" y2="1"><stop stop-color="#ff9f0a"/><stop offset="1" stop-color="#ff375f"/></linearGradient></defs>
+<rect width="400" height="300" rx="40" fill="url(#g)"/><circle cx="140" cy="150" r="70" fill="#fff" opacity=".9"/><path d="M230 90h110v24H230zM230 138h110v24H230zM230 186h70v24h-70z" fill="#fff"/><text x="200" y="280" font-family="Segoe UI" font-size="24" fill="#fff" text-anchor="middle">Vitrin SVG ğüşıöç</text></svg>

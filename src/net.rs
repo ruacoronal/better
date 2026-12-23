@@ -1,4 +1,6 @@
 //! WinHTTP ile basit GET (liste ve kanal logosu indirmek için).
+use crate::dil::tr;
+use crate::trf;
 use crate::util::{pcw, wide};
 use std::ffi::c_void;
 use windows::core::{w, PCWSTR};
@@ -15,18 +17,25 @@ impl Drop for H {
     }
 }
 fn h(p: *mut c_void) -> Result<H, String> {
-    if p.is_null() { Err("Bağlantı kurulamadı".into()) } else { Ok(H(p)) }
+    if p.is_null() { Err(tr("Bağlantı kurulamadı", "Couldn't connect").into()) } else { Ok(H(p)) }
 }
 pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     get_as(url, limit, "", "")
 }
 /// Kanalın istediği User-Agent ve Referer ile.
 pub fn get_as(url: &str, limit: usize, agent: &str, referer: &str) -> Result<Vec<u8>, String> {
-    let bad = |_| "Sunucuya ulaşılamadı. Adresi ve bağlantınızı denetleyin.".to_string();
+    fetch(url, limit, agent, referer, &|_| true)
+}
+/// Her parçadan sonra o ana kadar inen boyutu bildirir; `step` false dönerse durur.
+pub fn fetch(url: &str, limit: usize, agent: &str, referer: &str, step: &dyn Fn(usize) -> bool) -> Result<Vec<u8>, String> {
+    fetch_into(url, limit, agent, referer, &|b| step(b.len()))
+}
+fn fetch_into(url: &str, limit: usize, agent: &str, referer: &str, step: &dyn Fn(&[u8]) -> bool) -> Result<Vec<u8>, String> {
+    let bad = |_| tr("Sunucuya ulaşılamadı. Adresi ve bağlantınızı denetleyin.", "The server couldn't be reached. Check the address and your connection.").to_string();
     unsafe {
         let u: Vec<u16> = url.trim().encode_utf16().collect();
         let mut c = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, dwExtraInfoLength: u32::MAX, ..Default::default() };
-        WinHttpCrackUrl(&u, 0, &mut c).map_err(|_| "Adres geçersiz".to_string())?;
+        WinHttpCrackUrl(&u, 0, &mut c).map_err(|_| tr("Adres geçersiz", "Invalid address").to_string())?;
         let host = wide(&String::from_utf16_lossy(std::slice::from_raw_parts(c.lpszHostName.0, c.dwHostNameLength as usize)));
         let path = wide(&String::from_utf16_lossy(std::slice::from_raw_parts(c.lpszUrlPath.0, (c.dwUrlPathLength + c.dwExtraInfoLength) as usize)));
         let refw = wide(referer);
@@ -40,7 +49,7 @@ pub fn get_as(url: &str, limit: usize, agent: &str, referer: &str) -> Result<Vec
         let (mut code, mut len) = (0u32, 4u32);
         let _ = WinHttpQueryHeaders(rq.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut code as *mut _ as *mut c_void), &mut len, std::ptr::null_mut());
         if code != 200 {
-            return Err(format!("Sunucu isteği reddetti (HTTP {code})"));
+            return Err(trf!("Sunucu isteği reddetti (HTTP {code})", "The server refused the request (HTTP {code})"));
         }
         let mut out = vec![];
         let mut buf = vec![0u8; 64 << 10];
@@ -52,8 +61,23 @@ pub fn get_as(url: &str, limit: usize, agent: &str, referer: &str) -> Result<Vec
             }
             out.extend_from_slice(&buf[..n as usize]);
             if out.len() > limit {
-                return Err("Dosya beklenenden büyük".into());
+                return Err(tr("Dosya beklenenden büyük", "The file is larger than expected").into());
+            }
+            if !step(&out) {
+                return Err(tr("İndirme durduruldu", "Download stopped").into());
             }
         }
+    }
+}
+/// Dosyanın yalnızca başını okur.
+#[cfg(feature = "arac")]
+pub fn head(url: &str, n: usize) -> Result<Vec<u8>, String> {
+    let o = std::cell::RefCell::new(vec![]);
+    match fetch_into(url, usize::MAX, "", "", &|b| {
+        *o.borrow_mut() = b.to_vec();
+        b.len() < n
+    }) {
+        Err(e) if o.borrow().is_empty() => Err(e),
+        _ => Ok(o.into_inner()),
     }
 }

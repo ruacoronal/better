@@ -1,41 +1,57 @@
-<p align="center"><img src="varlik/simge.svg" width="112" alt="Better logosu"></p>
+<p align="center"><img src="varlik/simge.svg" width="112" alt="Better logo"></p>
 <h1 align="center">Better</h1>
-<p align="center">Windows için hızlı fotoğraf, video ve PDF görüntüleyici, medya merkezi</p>
+<p align="center">A fast photo, video and PDF viewer, music player and media center for Windows</p>
+<p align="center"><a href="BENIOKU.md">Türkçe</a> · <a href="MANUAL.md">Manual</a></p>
 
-![Medya merkezi](varlik/ekran.png)
+![Media center](varlik/ekran.png)
 
-## İndir
+## Download
 
-[Son sürümden](../../releases/latest) `Better-Kurulum-1.2.0.exe` dosyasını indirip açın. Yalnızca sizin hesabınıza kurulur, yönetici izni istemez. Kurmadan kullanmak isterseniz zip dosyasını bir klasöre çıkarın.
+Get `Better-Kurulum-1.6.0.exe` from the [latest release](../../releases/latest) and open it ("Kurulum" is Turkish for "setup"). It installs for your account only and does not ask for administrator rights. To use Better without installing, extract the zip file to a folder.
 
-Program imzalı değildir; SmartScreen uyarırsa **Ek bilgi → Yine de çalıştır** deyin. Windows 11'de (x64) denendi.
+The program is not signed. If SmartScreen warns you, choose **More info → Run anyway**. Tested on Windows 11 (x64).
 
-## Neler var
+The interface is in English or Turkish. It follows the Windows display language, and you can change it in Settings → Appearance.
 
-- **Fotoğraf:** JPEG, PNG, WebP, AVIF, JPEG XL, HEIC, SVG, EXR, HDR, PSD, RAW ve daha fazlası; döndürme, kırpma, dışa aktarma ve türe özel araçlar.
-- **PDF:** sayfa şeridi, yakınlaştırınca net kalan metin, parola desteği, sayfaları PNG ya da JPEG yapma.
-- **Video ve ses:** mpv tabanlı oynatıcı; altyazı ayarları, yayın kalitesi seçimi, kesme, GIF, MP3 ve MP4'e çevirme.
-- **Listeler:** M3U, M3U8, PLS ve XSPF; gruplar, arama ve kanal logoları.
-- **Medya merkezi:** buzlu cam arayüz, açık ve koyu tema; fare, klavye ve oyun kolu.
+## Features
 
-HEIC ve HEVC için Windows'un kendi codec paketleri gerekir. DRM korumalı yayınlar açılmaz.
+- **Photos:** JPEG, PNG, WebP, AVIF, JPEG XL, HEIC, SVG, EXR, HDR, PSD, RAW, XCF, EMF/WMF and more. Rotate, crop, export, print, compare side by side, rate, and convert many photos at once.
+- **Editing:** free crop and leveling, curves, white balance, shadows and highlights, sharpening, noise reduction, spot and red-eye removal, presets and watermarks. Edits go into a copy; the original never changes.
+- **Drawing and markup:** pressure-sensitive pen, pencil, calligraphy, highlighter, airbrush, neon and eraser with layers; arrows, text, numbers and blur or pixelation that cannot be undone from the copy.
+- **Library:** timeline by capture date, albums, tags, search, and finding duplicate and similar photos.
+- **PDF and comics:** page strip, text that stays sharp when zoomed, password support, CBZ (CBR is supported but has not been tested with real files).
+- **Music:** MP3, FLAC, M4A, Opus, OGG, WAV and more. Covers, timed lyrics, play queue, equalizer, tag editing, cutting, converting and loudness measurement.
+- **Video:** mpv-based player with subtitle settings, stream quality selection, lossless cutting, and conversion to GIF, MP3 and MP4.
+- **Playlists:** M3U, M3U8, PLS and XSPF with groups, search and channel logos.
+- **File management:** rename, move, copy and delete, with undo.
+- **Accessibility:** full keyboard use, screen reader support through UI Automation, high contrast and reduced motion.
+- **Updates:** checked from Settings; downloads are verified with SHA-256.
+- **Media center:** frosted glass interface in light and dark; mouse, keyboard and gamepad.
 
-Kısayollar ve ayrıntılar: [BENIOKU.md](BENIOKU.md)
+HEIC and HEVC need the codec packages from Microsoft. DRM-protected streams do not open.
 
-## Derleme
+Shortcuts and details: [MANUAL.md](MANUAL.md)
 
-Gerekenler: Rust (`x86_64-pc-windows-gnu`), Python 3 ve [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) sayfasındaki LGPL `mpv-dev` paketinden `libmpv-2.dll`.
+## Android
+
+The native Android gallery (Kotlin, Jetpack Compose, Android 11+) is in the [android](android/BENIOKU.md) folder. `Better-Android-1.0.0.apk` is attached to the [1.6.0 release](../../releases/tag/v1.6.0). It has only been tested on an emulator and is signed with a temporary test key: a later version with a permanent key will need a reinstall.
+
+## Building
+
+You need Rust (`x86_64-pc-windows-gnu`), Python 3, and `libmpv-2.dll` from the LGPL `mpv-dev` package at [mpv-winbuild](https://github.com/zhongfly/mpv-winbuild).
 
 ```
-python paketle.py yol\libmpv-2.dll
+python paketle.py path\to\libmpv-2.dll
 ```
 
-Çıktılar `dagitim` klasörüne yazılır.
+The output goes to the `dagitim` folder. The version is read from `Cargo.toml`. Run the tests with `cargo test --release`; small sample files are in `testler/ornek`. `testler/pencere.py` runs end-to-end checks in a hidden window.
 
-## Kullanılan bileşenler
+Changes: [CHANGELOG.md](CHANGELOG.md)
 
-[mpv](https://mpv.io) ve [FFmpeg](https://ffmpeg.org) (LGPL 2.1+, ayrı DLL), [Inter](https://rsms.me/inter/) (OFL 1.1), [Phosphor Icons](https://phosphoricons.com) (MIT). Rust kütüphanelerinin lisansları kurulumdaki `lisanslar` klasöründedir.
+## Components
 
-## Lisans
+[mpv](https://mpv.io) and [FFmpeg](https://ffmpeg.org) (LGPL 2.1+, separate DLL), [Inter](https://rsms.me/inter/) (OFL 1.1), [Phosphor Icons](https://phosphoricons.com) (MIT). The licenses of the Rust libraries are in the `lisanslar` folder of the installation.
 
-Better'ın kendi kodu [MIT](LICENSE) lisanslıdır. Yukarıdaki bileşenler kendi lisanslarıyla dağıtılır.
+## License
+
+Better's own code is under the [MIT](LICENSE) license. The components above are distributed under their own licenses.

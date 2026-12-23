@@ -1,4 +1,5 @@
 //! Küçük yardımcılar: metin, biçimleme, zaman, ayar dosyası.
+use crate::trf;
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
 
@@ -16,7 +17,7 @@ pub fn pcw(v: &[u16]) -> PCWSTR {
 pub fn fmt_size(b: u64) -> String {
     let f = b as f64;
     let (v, u) = if b < 1024 {
-        return format!("{b} bayt");
+        return trf!("{b} bayt", "{b} bytes");
     } else if b < 1 << 20 {
         (f / 1024.0, "KB")
     } else if b < 1 << 30 {
@@ -25,7 +26,7 @@ pub fn fmt_size(b: u64) -> String {
         (f / 1073741824.0, "GB")
     };
     let s = if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
-    format!("{} {u}", s.replace('.', ","))
+    format!("{} {u}", if crate::dil::en() { s } else { s.replace('.', ",") })
 }
 /// Saniyeyi 1:02:03 biçiminde yazar.
 pub fn fmt_time(t: f64) -> String {
@@ -34,7 +35,8 @@ pub fn fmt_time(t: f64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 pub fn fmt_num(v: f64, digits: usize) -> String {
-    format!("{v:.digits$}").replace('.', ",")
+    let s = format!("{v:.digits$}");
+    if crate::dil::en() { s } else { s.replace('.', ",") }
 }
 pub fn file_name(p: &Path) -> String {
     p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -55,29 +57,7 @@ pub fn sibling(p: &Path, suffix: &str, ext: &str) -> PathBuf {
     out
 }
 
-/// Yarım kalan yazmalar özgün dosyayı bozmasın diye önce geçici dosyaya yazar.
-pub fn write_atomic(dst: &Path, data: &[u8]) -> std::io::Result<()> {
-    use windows::Win32::Storage::FileSystem::*;
-    let tmp = dst.with_file_name(format!(".{}.better-tmp", file_name(dst)));
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-    }
-    let r = if dst.exists() {
-        unsafe {
-            ReplaceFileW(pcw(&wpath(dst)), pcw(&wpath(&tmp)), None, REPLACE_FILE_FLAGS(0), None, None)
-                .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
-        }
-    } else {
-        std::fs::rename(&tmp, dst)
-    };
-    if r.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    r
-}
+pub use crate::guvenli::write_atomic;
 
 /// Veriyi satır bloklarına bölüp çekirdeklere dağıtır.
 pub fn par_rows<F: Fn(usize, &mut [u8]) + Sync>(data: &mut [u8], stride: usize, f: F) {
@@ -121,7 +101,8 @@ pub fn fmt_date(t: std::time::SystemTime) -> String {
         let _ = SystemTimeToTzSpecificLocalTime(None, &a, &mut b);
     }
     const AY: [&str; 12] = ["Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara"];
-    format!("{} {} {} {:02}:{:02}", b.wDay, AY[(b.wMonth.clamp(1, 12) - 1) as usize], b.wYear, b.wHour, b.wMinute)
+    let ay = if crate::dil::en() { ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] } else { AY };
+    format!("{} {} {} {:02}:{:02}", b.wDay, ay[(b.wMonth.clamp(1, 12) - 1) as usize], b.wYear, b.wHour, b.wMinute)
 }
 
 /// Basit anahtar=değer ayarları (%APPDATA%\Better\ayarlar.ini).
@@ -133,6 +114,8 @@ pub const OFF: i32 = -30000;
 pub struct Settings {
     pub path: PathBuf,
     map: std::collections::BTreeMap<String, String>,
+    /// Bu pencerede değişen, henüz diske yazılmamış anahtarlar.
+    dirty: std::cell::RefCell<std::collections::BTreeSet<String>>,
 }
 impl Settings {
     pub fn load() -> Self {
@@ -146,27 +129,72 @@ impl Settings {
             }
         }
         let path = dir.join("ayarlar.ini");
-        let mut map = std::collections::BTreeMap::new();
-        if let Ok(t) = std::fs::read_to_string(&path) {
-            for l in t.lines() {
-                if let Some((k, v)) = l.split_once('=') {
-                    map.insert(k.trim().to_string(), v.trim().to_string());
-                }
-            }
-        }
-        Self { path, map }
+        let map = Self::read(&path).unwrap_or_default();
+        Self { path, map, dirty: Default::default() }
+    }
+    fn read(p: &Path) -> std::io::Result<std::collections::BTreeMap<String, String>> {
+        let t = crate::guvenli::read_text(p)?;
+        Ok(t.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim().to_string())).collect())
     }
     pub fn num(&self, k: &str, d: f64) -> f64 {
         self.map.get(k).and_then(|v| v.parse().ok()).unwrap_or(d)
     }
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.map.get(k).map(|s| s.as_str())
+    }
     pub fn set(&mut self, k: &str, v: impl ToString) {
         self.map.insert(k.into(), v.to_string());
+        self.dirty.borrow_mut().insert(k.into());
     }
-    pub fn save(&self) {
+    /// Diskteki güncel hâlin üstüne yalnızca burada değişenleri yazar: açık pencereler birbirinin ayarını geri almaz.
+    pub fn save(&self) -> std::io::Result<()> {
+        let mut d = self.dirty.borrow_mut();
+        if d.is_empty() {
+            return Ok(());
+        }
         if let Some(d) = self.path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let t: String = self.map.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
-        let _ = std::fs::write(&self.path, t);
+        crate::guvenli::locked("ayar", || {
+            // Okunamayan ayarların üstüne yazılmaz; değişiklik bir sonraki kayda kalır.
+            let mut m = Self::read(&self.path)?;
+            m.extend(d.iter().filter_map(|k| Some((k.clone(), self.map.get(k)?.clone()))));
+            let t: String = m.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect();
+            write_atomic(&self.path, t.as_bytes())
+        })?;
+        d.clear();
+        Ok(())
+    }
+}
+/// Hız ölçümü açık mı (BETTER_OLCUM).
+pub fn measuring() -> bool {
+    static M: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var_os("BETTER_OLCUM").is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn two_windows_keep_each_others_settings() {
+        let p = std::env::temp_dir().join(format!("better-ayar-{}.ini", std::process::id()));
+        std::fs::write(&p, "ses=50\r\ntema=0\r\n").unwrap();
+        let open = || Settings { path: p.clone(), map: Settings::read(&p).unwrap_or_default(), dirty: Default::default() };
+        let (mut a, mut b) = (open(), open());
+        a.set("tema", 2);
+        a.save().unwrap();
+        b.set("ses", 80);
+        b.save().unwrap();
+        a.set("eq", 1);
+        a.save().unwrap();
+        let c = open();
+        assert_eq!((c.get("tema"), c.get("ses"), c.get("eq")), (Some("2"), Some("80"), Some("1")));
+        // Dosya o an okunamıyorsa ayarlar boş sayılıp ezilmez; değişiklik kaybolmaz, sonraki kayıtta yazılır.
+        b.set("tema", 1);
+        crate::guvenli::unreadable(&p, || assert!(b.save().is_err()));
+        assert_eq!((open().get("tema"), open().get("ses"), open().get("eq")), (Some("2"), Some("80"), Some("1")));
+        b.save().unwrap();
+        assert_eq!((open().get("tema"), open().get("ses"), open().get("eq")), (Some("1"), Some("80"), Some("1")));
+        std::fs::remove_file(p).unwrap();
     }
 }

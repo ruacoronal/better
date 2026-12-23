@@ -1,6 +1,6 @@
 //! Gezilebilir öğeler: yerel dosyalar ve ağ yayınları aynı türle temsil edilir.
-use crate::formats::{kind_of, Kind};
-use crate::util::{file_name, pcw, wpath};
+use crate::formats::{kind_at, kind_of, kind_open, worth_probing, Kind};
+use crate::util::{ext_of, file_name, pcw, wpath};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -22,18 +22,25 @@ pub struct Item {
 }
 impl Item {
     pub fn file(p: &Path) -> Item {
+        Item { kind: kind_open(p), ..Item::bare(p) }
+    }
+    fn bare(p: &Path) -> Item {
         let m = std::fs::metadata(p).ok();
         Item {
             path: p.into(),
             url: false,
             title: file_name(p),
-            kind: kind_of(p),
+            kind: Kind::Unknown,
             size: m.as_ref().map_or(0, |m| m.len()),
             time: m.and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH),
             logo: String::new(),
             group: String::new(),
             opts: vec![],
         }
+    }
+    /// Daha önce açılmış dosya: uzantısı tanınıyorsa içine bakılmaz.
+    pub fn known(p: &Path) -> Item {
+        Item { kind: kind_at(p), ..Item::bare(p) }
     }
     pub fn from_url(u: &str) -> Item {
         let clean = u.split(['?', '#', '|']).next().unwrap_or(u);
@@ -79,19 +86,35 @@ pub fn sort(v: &mut [Item], by: Sort) {
         Sort::Size => v.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| natural(&a.path, &b.path))),
     }
 }
-/// Klasördeki tüm desteklenen dosyalar. Boyut ve tarih dizin kaydından gelir, dosyalar açılmaz.
+/// Klasördeki tüm desteklenen dosyalar. Boyut ve tarih dizin kaydından gelir; yalnızca uzantısı
+/// tanınmayanların ilk baytlarına bakılır, o da kısa bir süreyle sınırlıdır.
 pub fn list_dir(dir: &Path, by: Sort) -> Vec<Item> {
+    use std::os::windows::fs::MetadataExt;
     let mut v = vec![];
+    let mut spent = std::time::Duration::ZERO;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
-            let kind = kind_of(&p);
-            if kind == Kind::Unknown || kind == Kind::Playlist {
+            let mut kind = kind_of(&p);
+            if kind == Kind::Playlist || kind == Kind::Unknown && (spent.as_millis() > 150 || !worth_probing(&ext_of(&p))) {
                 continue;
             }
             let Ok(m) = e.metadata() else { continue };
             if !m.is_file() || is_hidden(&m) {
                 continue;
+            }
+            if kind == Kind::Unknown {
+                // Yalnızca bulutta duran dosyaya bakmak onu indirtir.
+                const CLOUD: u32 = 0x40_0000 | 0x4_0000 | 0x1000;
+                if m.len() < 16 || m.file_attributes() & CLOUD != 0 {
+                    continue;
+                }
+                let t = std::time::Instant::now();
+                kind = kind_at(&p);
+                spent += t.elapsed();
+                if matches!(kind, Kind::Unknown | Kind::Playlist) {
+                    continue;
+                }
             }
             v.push(Item {
                 title: file_name(&p),

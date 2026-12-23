@@ -2,13 +2,19 @@
 
     python paketle.py <libmpv-2.dll yolu> [LGPL metni yolu]
 
-Çıktı: dagitim/Better/, dagitim/Better-1.2.0-x64.zip ve dagitim/Better-Kurulum-1.2.0.exe
+    python paketle.py denetle
+
+İkinci kullanım, son paketten sonra kaynağın değişip değişmediğini içeriğe bakarak söyler.
+
+Çıktı: dagitim/Better/, dagitim/Better-X.Y.Z-x64.zip ve dagitim/Better-Kurulum-X.Y.Z.exe (sürüm Cargo.toml'dan okunur)
 """
-import ctypes as C, json, os, shutil, struct, subprocess, sys, zipfile, zlib
+import ctypes as C, hashlib, json, os, re, shutil, struct, subprocess, sys, zipfile, zlib
 from pathlib import Path
 
 KOK = Path(__file__).resolve().parent
-SURUM = (1, 1, 0, 0)
+# Sürüm tek yerde, Cargo.toml dosyasında durur.
+AD = re.search(r'^version = "([\d.]+)"', (KOK / "Cargo.toml").read_text("utf-8"), re.M)[1]
+SURUM = tuple(int(x) for x in AD.split(".")) + (0,)
 MANIFEST = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
 <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo>
@@ -33,7 +39,7 @@ def dugum(ad, deger=b"", metin=False, ic=()):
 def surum_bilgisi():
     a, b, c, d = SURUM
     sabit = struct.pack("<13I", 0xFEEF04BD, 0x10000, a << 16 | b, c << 16 | d, a << 16 | b, c << 16 | d, 0x3F, 0, 0x40004, 1, 0, 0, 0)
-    alan = {"CompanyName": "Better", "FileDescription": "Better", "FileVersion": "1.2.0", "InternalName": "Better", "OriginalFilename": "Better.exe", "ProductName": "Better", "ProductVersion": "1.2.0"}
+    alan = {"CompanyName": "Better", "FileDescription": "Better", "FileVersion": AD, "InternalName": "Better", "OriginalFilename": "Better.exe", "ProductName": "Better", "ProductVersion": AD}
     s = [dugum(k, (v + "\0").encode("utf-16le"), True) for k, v in alan.items()]
     return dugum("VS_VERSION_INFO", sabit, ic=[
         dugum("StringFileInfo", ic=[dugum("041f04b0", ic=s)]),
@@ -123,7 +129,27 @@ def yolsuz():
     os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(f"--remap-path-prefix={a}={b}" for a, b in reversed(es))
 
 
+def kaynaklar():
+    """Pakete giren her dosyanın içerik özeti. Tarihe bakılmaz: dosyaya dokunmak değişiklik sayılmaz."""
+    v = [KOK / x for x in ("Cargo.toml", "Cargo.lock", "paketle.py", "BENIOKU.md", "MANUAL.md", "CHANGELOG.md")]
+    v += [p for a in ("src", "varlik") for p in (KOK / a).rglob("*") if p.is_file()]
+    return {p.relative_to(KOK).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(v)}
+
+
+def denetle():
+    kayit, ku = KOK / f"dagitim/kaynak-{AD}.json", KOK / f"dagitim/Better-Kurulum-{AD}.exe"
+    if not kayit.exists() or not ku.exists():
+        sys.exit(f"UYARI: {AD} henüz paketlenmemiş")
+    eski, yeni = json.loads(kayit.read_text("utf-8")), kaynaklar()
+    fark = sorted(p for p in eski.keys() | yeni.keys() if eski.get(p) != yeni.get(p))
+    if fark:
+        sys.exit("UYARI: paketten sonra değişen kaynak var, yeniden paketleyin:\n  " + "\n  ".join(fark))
+    print(f"{AD} paketi kaynakla aynı ({len(yeni)} dosya)")
+
+
 def main():
+    if sys.argv[1:] == ["denetle"]:
+        return denetle()
     yolsuz()
     dll = Path(sys.argv[1])
     hedef = Path(os.environ.get("CARGO_TARGET_DIR", KOK / "target")) / "release"
@@ -132,6 +158,7 @@ def main():
     subprocess.run(["cargo", "build", "--release", "--features", "arac"], cwd=KOK, check=True)
     shutil.copy2(dll, hedef / "libmpv-2.dll") if not (hedef / "libmpv-2.dll").exists() else None
     subprocess.run([hedef / "Better.exe", "simge", KOK / "varlik/simge.svg", ico], check=True)
+    once = kaynaklar()
     subprocess.run(["cargo", "build", "--release"], cwd=KOK, check=True)
 
     d = KOK / "dagitim/Better"
@@ -140,6 +167,8 @@ def main():
     kaynak_yaz(d / "Better.exe", ico)
     shutil.copy2(dll, d / "libmpv-2.dll")
     shutil.copy2(KOK / "BENIOKU.md", d / "BENIOKU.md")
+    shutil.copy2(KOK / "MANUAL.md", d / "MANUAL.md")
+    shutil.copy2(KOK / "CHANGELOG.md", d / "CHANGELOG.md")
     shutil.copy2(KOK / "varlik/Inter-OFL.txt", d / "lisanslar/Inter.txt")
     shutil.copy2(KOK / "varlik/Phosphor-LICENSE.txt", d / "lisanslar/Phosphor.txt")
     n = lisanslar(d / "lisanslar/Rust-kutuphaneleri.txt")
@@ -151,12 +180,15 @@ def main():
         not_ += "\n" + Path(sys.argv[2]).read_text("utf-8", "replace")
     (d / "lisanslar/mpv-FFmpeg.txt").write_text(not_, "utf-8")
 
-    z = KOK / "dagitim/Better-1.2.0-x64.zip"
+    z = KOK / f"dagitim/Better-{AD}-x64.zip"
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as f:
         for p in sorted(d.rglob("*")):
             f.write(p, p.relative_to(d.parent))
-    ku = KOK / "dagitim/Better-Kurulum-1.2.0.exe"
+    ku = KOK / f"dagitim/Better-Kurulum-{AD}.exe"
     kurulum(d, ku)
+    if kaynaklar() != once:
+        sys.exit("UYARI: paketleme sürerken kaynak değişti, yeniden paketleyin")
+    (KOK / f"dagitim/kaynak-{AD}.json").write_text(json.dumps(once, indent=1), "utf-8")
     print(f"kurulum {ku.stat().st_size / 2**20:.1f} MB")
     print(f"{n} kütüphane lisansı, paket {z.stat().st_size / 2**20:.1f} MB")
 

@@ -1,5 +1,6 @@
 //! Direct3D 11 + Direct2D + DirectComposition çizim katmanı.
 //! Video (mpv) ve arayüz ayrı takas zincirlerinde durur, GPU'da üst üste birleştirilir.
+use crate::dil::tr;
 use crate::decode::Pix;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -82,9 +83,19 @@ pub struct Theme {
     pub fill2: C,
     pub line: C,
     pub accent: C,
+    /// Vurgu rengi üstündeki yazı.
+    pub on: C,
     pub danger: C,
+    /// Windows karşıtlık teması açık.
+    pub hc: bool,
 }
 impl Theme {
+    /// Windows karşıtlık temasının renkleri: zemin, yazı, vurgu, vurgu üstü yazı. Saydamlık kullanılmaz.
+    pub fn contrast(c: [u32; 4]) -> Theme {
+        let [bg, fg, ac, on] = c.map(C::hex);
+        let dark = bg.0 * 0.3 + bg.1 * 0.59 + bg.2 * 0.11 < 0.5;
+        Theme { dark, canvas: bg, glass: bg, glass_solid: bg, text: fg, dim: fg, fill: bg.mix(fg, 0.14), fill2: bg.mix(fg, 0.45), line: fg, accent: ac, on, danger: C::hex(if dark { 0xff8a80 } else { 0xb00020 }), hc: true }
+    }
     pub fn new(dark: bool) -> Theme {
         if dark {
             Theme {
@@ -98,6 +109,8 @@ impl Theme {
                 fill2: WHITE.a(0.17),
                 line: WHITE.a(0.10),
                 accent: C::hex(0x0a84ff),
+                on: WHITE,
+                hc: false,
                 danger: C::hex(0xff453a),
             }
         } else {
@@ -112,6 +125,8 @@ impl Theme {
                 fill2: BLACK.a(0.12),
                 line: BLACK.a(0.10),
                 accent: C::hex(0x007aff),
+                on: WHITE,
+                hc: false,
                 danger: C::hex(0xff3b30),
             }
         }
@@ -165,7 +180,7 @@ pub fn upload(p: &Pix) -> std::result::Result<Tex, String> {
             };
             let s = D3D11_SUBRESOURCE_DATA { pSysMem: p.data[(y as usize * p.w as usize + x as usize) * 4..].as_ptr() as *const _, SysMemPitch: p.w * 4, SysMemSlicePitch: 0 };
             let mut t = None;
-            unsafe { d3d().CreateTexture2D(&d, Some(&s), Some(&mut t)) }.map_err(|_| "Ekran kartı belleği yetersiz".to_string())?;
+            unsafe { d3d().CreateTexture2D(&d, Some(&s), Some(&mut t)) }.map_err(|_| tr("Ekran kartı belleği yetersiz", "Not enough graphics memory").to_string())?;
             tiles.push((t.unwrap(), r(x as f32, y as f32, w as f32, h as f32)));
         }
     }
@@ -228,12 +243,18 @@ pub struct Gfx {
     blur: Option<ID2D1Bitmap1>,
     fx_blur: ID2D1Effect,
     fx_color: ID2D1Effect,
+    /// sRGB'den ekranın renk profiline; profil sıradansa yok.
+    fx_mon: Option<ID2D1Effect>,
     brush: ID2D1SolidColorBrush,
     glass: Option<ID2D1BitmapBrush1>,
     checker: Option<ID2D1BitmapBrush1>,
     dw: IDWriteFactory,
     fonts: HashMap<Ts, IDWriteTextFormat>,
     pub scale: f32,
+    /// Ekran okuyucu açıkken bu karede yazılan metinler.
+    pub rec: Option<Vec<(R, String)>>,
+    /// Karşıtlık teması renkleri (yoksa kapalı).
+    pub contrast: Option<[u32; 4]>,
     pub px: (u32, u32),
     pub backdrop: bool,
     /// Sahne keskin değil, bulanık çizilsin (medya merkezi arka planı).
@@ -256,6 +277,13 @@ fn embedded(dw: &IDWriteFactory) -> Result<Fonts> {
         }
         Ok(Fonts { all: Some(f.CreateFontCollectionFromFontSet(&b.CreateFontSet()?)?.cast()?), _loader: Some(l) })
     }
+}
+/// Pencere dışında, dosyaya çizim için gömülü yazı tipleri.
+pub fn fonts(dw: &IDWriteFactory) -> Option<IDWriteFontCollection> {
+    let f = embedded(dw).ok()?;
+    let v = f.all.clone();
+    std::mem::forget(f); // yükleyici program boyunca yaşar
+    v
 }
 /// Videonun aynı takas zincirini gösteren, panel biçiminde kırpılmış bulanık katman.
 struct Frost {
@@ -314,8 +342,8 @@ impl Gfx {
             let fx_color = ctx.CreateEffect(&CLSID_D2D1ColorMatrix)?;
             let brush = ctx.CreateSolidColorBrush(&WHITE.f(), None)?;
             let mut g = Gfx {
-                ctx, factory, swap, comp, _target: target, video, frost, plates: RefCell::new(vec![]), has_video: false, fx_sat, font_sets, back: None, scene: None, small: None, blur: None, fx_blur, fx_color, brush, glass: None, checker: None, dw,
-                fonts: HashMap::new(), scale, px: (w, h), backdrop: false, soft: false, theme: Theme::new(dark),
+                ctx, factory, swap, comp, _target: target, video, frost, plates: RefCell::new(vec![]), has_video: false, fx_sat, font_sets, back: None, scene: None, small: None, blur: None, fx_blur, fx_mon: None, fx_color, brush, glass: None, checker: None, dw,
+                fonts: HashMap::new(), scale, rec: None, contrast: crate::shell::contrast(), px: (w, h), backdrop: false, soft: false, theme: Theme::new(dark),
             };
             g.make_targets()?;
             Ok(g)
@@ -476,6 +504,9 @@ impl Gfx {
         }
     }
 
+    pub fn kit(&self) -> crate::isaret::Kit {
+        crate::isaret::Kit { factory: self.factory.clone(), dw: self.dw.clone(), fonts: self.font_sets.all.clone() }
+    }
     // ---- ilkel çizimler
     pub fn col(&self, c: C) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c.f()) };
@@ -536,6 +567,9 @@ impl Gfx {
     }
     /// Camın ışık vuran üst kenarı parlak, altı sönük ince çizgisi.
     pub fn edge(&self, a: R, rad: f32, k: f32) {
+        if self.theme.hc {
+            return self.ring(a, rad, self.theme.line.fade(k), 1.5);
+        }
         let (hi, lo) = if self.theme.dark { (WHITE.a(0.34 * k), WHITE.a(0.07 * k)) } else { (WHITE.a(0.95 * k), BLACK.a(0.09 * k)) };
         let w = 1.0f32.max(1.25 / self.scale);
         let i = a.inset(w / 2.0);
@@ -574,9 +608,6 @@ impl Gfx {
     }
     pub fn unclip(&self) {
         unsafe { self.ctx.PopAxisAlignedClip() }
-    }
-    pub fn xf(&self, m: Matrix3x2) {
-        unsafe { self.ctx.SetTransform(&m) }
     }
 
     // ---- metin
@@ -621,6 +652,12 @@ impl Gfx {
         if s.is_empty() || a.w <= 0.0 || c.3 <= 0.003 {
             return;
         }
+        if let Some(v) = &mut self.rec {
+            // Simge yazı tipindeki karakterler okunmaz.
+            if !s.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)) {
+                v.push((a, s.into()));
+            }
+        }
         let f = self.font(t);
         let u: Vec<u16> = s.encode_utf16().collect();
         let opt = if t.3 { D2D1_DRAW_TEXT_OPTIONS_NONE } else { D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP };
@@ -653,6 +690,26 @@ impl Gfx {
         Some(Img { tiles, w: t.w, h: t.h, opaque: t.opaque })
     }
     /// Görüntüyü `m` dönüşümüyle (görüntü pikseli → DIP) çizer. `color` 5×4 renk matrisidir.
+    /// Çizim karesi: önceden çarpılmış BGRA.
+    pub fn tile(&self, px: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap1> {
+        let p = D2D1_BITMAP_PROPERTIES1 { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0, ..Default::default() };
+        unsafe { self.ctx.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr().cast()), w * 4, &p).ok() }
+    }
+    /// Çizim karelerini tek dönüşümle yan yana koyar.
+    pub fn draw_tiles<'a>(&self, v: impl Iterator<Item = (&'a ID2D1Bitmap1, R)>, m: Matrix3x2) {
+        unsafe {
+            self.ctx.SetTransform(&m);
+            self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            let k = (m.M11 * m.M11 + m.M12 * m.M12).sqrt() * self.scale;
+            let ip = if k < 0.999 { D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC } else { D2D1_INTERPOLATION_MODE_LINEAR };
+            for (b, a) in v {
+                let q = a.d2d();
+                self.ctx.DrawBitmap(b, Some(&q), 1.0, ip, None, None);
+            }
+            self.ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.ctx.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+        }
+    }
     pub fn draw_img(&self, i: &Img, m: Matrix3x2, opacity: f32, sharp: bool, color: Option<&[f32; 20]>) {
         unsafe {
             self.ctx.SetTransform(&m);
@@ -674,7 +731,17 @@ impl Gfx {
                     let _ = self.fx_color.SetValue(D2D1_COLORMATRIX_PROP_COLOR_MATRIX.0 as u32, D2D1_PROPERTY_TYPE_MATRIX_5X4, &bytes);
                     let _ = self.fx_color.SetValue(D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT.0 as u32, D2D1_PROPERTY_TYPE_BOOL, &1u32.to_ne_bytes());
                     self.fx_color.SetInput(0, b, true);
-                    if let Ok(o) = self.fx_color.GetOutput() {
+                }
+                let mut o = color.and_then(|_| self.fx_color.GetOutput().ok());
+                if let Some(fx) = &self.fx_mon {
+                    match &o {
+                        Some(o) => fx.SetInput(0, o, true),
+                        None => fx.SetInput(0, b, true),
+                    }
+                    o = fx.GetOutput().ok();
+                }
+                if color.is_some() || self.fx_mon.is_some() {
+                    if let Some(o) = o {
                         // Efekt çıktısı bitmap DPI'ını tanımaz, pikselleri ekran DPI'ıyla ölçer; farkı dönüşüm kapatır.
                         let s = self.scale;
                         self.ctx.SetTransform(&Matrix3x2 { M11: m.M11 * s, M12: m.M12 * s, M21: m.M21 * s, M22: m.M22 * s, M31: m.M31, M32: m.M32 });
@@ -735,8 +802,22 @@ impl Gfx {
             }
         }
     }
+    /// Fotoğrafların gösterileceği ekranın ICC profili; `None` sRGB sayılır.
+    pub fn set_profile(&mut self, icc: Option<&[u8]>) {
+        self.fx_mon = icc.and_then(|p| unsafe {
+            let fx = self.ctx.CreateEffect(&CLSID_D2D1ColorManagement).ok()?;
+            let (a, b) = (self.ctx.CreateColorContext(D2D1_COLOR_SPACE_SRGB, None).ok()?, self.ctx.CreateColorContext(D2D1_COLOR_SPACE_CUSTOM, Some(p)).ok()?);
+            for (k, c) in [(D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, a), (D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, b)] {
+                fx.SetValue(k.0 as u32, D2D1_PROPERTY_TYPE_COLOR_CONTEXT, &(c.as_raw() as usize).to_ne_bytes()).ok()?;
+            }
+            Some(fx)
+        });
+    }
     pub fn set_dark(&mut self, dark: bool) {
-        self.theme = Theme::new(dark);
+        self.theme = match self.contrast {
+            Some(c) => Theme::contrast(c),
+            None => Theme::new(dark),
+        };
         self.checker = None;
     }
     pub fn poly(&self, pts: &[(f32, f32)], c: C) {
@@ -778,6 +859,3 @@ fn frosts(comp: &IDCompositionDesktopDevice, root: &IDCompositionVisual2, video:
 }
 #[allow(unused)]
 fn _t(_: Vector2, _: PCWSTR) {}
-pub fn scale_at(k: f32, cx: f32, cy: f32) -> Matrix3x2 {
-    Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) }
-}

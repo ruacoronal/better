@@ -1,5 +1,8 @@
 //! Medya merkezi: salon ekranına uygun ana sayfa ve klasör/liste ızgarası.
 //! Fare, klavye ve oyun koluyla aynı odak mantığı kullanılır.
+use crate::dil::{late, tr};
+use crate::trf;
+use crate::album::Al;
 use crate::app::*;
 use crate::formats::Kind;
 use crate::gfx::*;
@@ -19,6 +22,8 @@ pub const TABS: [&str; 6] = ["Ana Sayfa", "Videolar", "Fotoğraflar", "Müzik", 
 pub enum Go {
     Item(usize),
     All,
+    /// Etiketlerden derlenen şarkılar; `true` ise hemen çalar, değilse ızgarada açar.
+    Songs(Vec<Item>, bool),
     List(String),
     Do(Act),
 }
@@ -45,6 +50,8 @@ pub struct Home {
     pub lib: Library,
     pub scanned: bool,
     pub scanning: bool,
+    /// Süren klasör taramasını durdurur.
+    pub stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub tab: usize,
     pub rows: Vec<Row>,
     pub focus: (usize, usize),
@@ -67,14 +74,59 @@ pub struct Home {
     pub dirty: bool,
     pub group: usize,
     pub groups: Vec<(String, usize)>,
-    vis: Vec<usize>,
+    pub vis: Vec<usize>,
+    pub sels: std::collections::HashSet<std::path::PathBuf>,
+    pub anchor: usize,
+    /// Puan süzgeci: en az bu kadar yıldız.
+    pub stars: u8,
     pub by: f32,
     pub tby: f32,
     gy: f32,
     cols: usize,
     pub max_by: f32,
+    /// Izgaranın satırları; süzgeç ya da sütun sayısı değişince yeniden dizilir.
+    lay: Vec<Line>,
+    lay_for: (usize, u32),
+}
+/// Izgara satırı: ya bir bölüm başlığı ya da `vis` içindeki `at..at+n` karoları.
+struct Line {
+    y: f32,
+    at: usize,
+    n: usize,
+    head: Option<i64>,
+}
+const HEAD: f32 = 44.0;
+/// Bölüm anahtarı değiştikçe araya başlık girer.
+fn lines(n: usize, cols: usize, rh: f32, key: impl Fn(usize) -> Option<i64>) -> Vec<Line> {
+    let (mut v, mut y, mut i): (Vec<Line>, f32, usize) = (vec![], 0.0, 0);
+    let mut was = None;
+    while i < n {
+        let k = key(i);
+        if k.is_some() && k != was {
+            v.push(Line { y, at: i, n: 0, head: k });
+            y += HEAD;
+            was = k;
+        }
+        let m = (i + 1..n.min(i + cols)).find(|j| key(*j) != k).unwrap_or(n.min(i + cols)) - i;
+        v.push(Line { y, at: i, n: m, head: None });
+        y += rh;
+        i += m;
+    }
+    v
 }
 impl Home {
+    /// Komutların uygulanacağı öğelerin sırası: görünen seçililer, seçim yoksa üzerinde durulan. Süzgecin gizlediği bir dosya hiç girmez.
+    pub fn chosen(&self, items: &[Item]) -> Vec<usize> {
+        let one = self.sels.is_empty();
+        self.vis.iter().copied().filter(|i| if one { *i == self.sel } else { items.get(*i).is_some_and(|x| self.sels.contains(&x.path)) }).collect()
+    }
+    /// Grup, puan süzgeci ya da arama değişince ekrandan kalkan dosyaların seçimi de kalkar.
+    fn drop_unseen(&mut self, items: &[Item]) {
+        if !self.sels.is_empty() {
+            let seen: std::collections::HashSet<&std::path::PathBuf> = self.vis.iter().map(|i| &items[*i].path).collect();
+            self.sels.retain(|p| seen.contains(p));
+        }
+    }
     pub fn reset_browse(&mut self) {
         self.group = 0;
         self.query = Field::default();
@@ -82,6 +134,9 @@ impl Home {
         self.dirty = true;
         self.reveal = true;
         self.sel = 0;
+        self.sels.clear();
+        self.anchor = 0;
+        self.stars = 0;
         self.gy = 0.0;
         self.by = 0.0;
         self.tby = 0.0;
@@ -90,9 +145,9 @@ impl Home {
 fn when(t: SystemTime) -> String {
     let d = SystemTime::now().duration_since(t).map(|d| d.as_secs() / 86400).unwrap_or(0);
     match d {
-        0 => "Bugün".into(),
-        1 => "Dün".into(),
-        2..=30 => format!("{d} gün önce"),
+        0 => tr("Bugün", "Today").into(),
+        1 => tr("Dün", "Yesterday").into(),
+        2..=30 => trf!("{d} gün önce", "{d} days ago"),
         _ => fmt_date(t).rsplit_once(' ').map(|x| x.0.to_string()).unwrap_or_default(),
     }
 }
@@ -103,15 +158,16 @@ impl App {
     }
     fn item_card(&self, i: usize, it: &Item) -> Card {
         let sub = if it.url {
-            if it.group.is_empty() { "Ağ yayını".into() } else { it.group.clone() }
+            if it.group.is_empty() { tr("Ağ yayını", "Network stream").into() } else { it.group.clone() }
         } else if it.kind == Kind::Audio {
             it.group.clone()
         } else {
             when(it.time)
         };
+        let tag = self.mu.tags.get(&it.path).filter(|b| !b.title.is_empty());
         Card {
-            title: it.title.clone(),
-            sub,
+            title: tag.map_or(it.title.clone(), |b| b.title.clone()),
+            sub: tag.map(|b| b.artist.clone()).filter(|a| !a.is_empty()).unwrap_or(sub),
             thumb: if it.url { it.logo.clone() } else { it.key() },
             icon: "",
             kind: it.kind,
@@ -125,9 +181,45 @@ impl App {
         }
         let mut cards: Vec<Card> = items.iter().take(max).enumerate().map(|(i, it)| self.item_card(i, it)).collect();
         if items.len() > 4 {
-            cards.push(Card { title: "Tümünü göster".into(), sub: format!("{} öğe", items.len()), thumb: String::new(), icon: icons::GRID, kind: Kind::Unknown, prog: 0.0, go: Go::All });
+            cards.push(Card { title: tr("Tümünü göster", "Show all").into(), sub: trf!("{} öğe", "{} items", items.len()), thumb: String::new(), icon: icons::GRID, kind: Kind::Unknown, prog: 0.0, go: Go::All });
         }
         Some(Row { title: title.into(), items, cards, aspect, hero: false, x: 0.0 })
+    }
+    /// Etiketlere göre albüm ya da sanatçı sırası; kart, içindeki şarkıları açar.
+    fn group_row(&self, title: &str, albums: bool) -> Option<Row> {
+        let mut order: Vec<(String, String)> = vec![];
+        let mut m: std::collections::HashMap<(String, String), Vec<&Item>> = Default::default();
+        for i in &self.home.lib.music {
+            let Some(b) = self.mu.tags.get(&i.path) else { continue };
+            let k = if albums { (b.album.clone(), b.by.clone()) } else { (b.by.clone(), String::new()) };
+            if k.0.is_empty() {
+                continue;
+            }
+            if !m.contains_key(&k) {
+                order.push(k.clone());
+            }
+            m.entry(k).or_default().push(i);
+        }
+        let mut cards = vec![];
+        for k in order {
+            let mut v = m.remove(&k).unwrap();
+            if v.len() < 2 {
+                continue; // tek şarkılar klasör sıralarında zaten görünür
+            }
+            let t = |i: &Item| &self.mu.tags[&i.path];
+            v.sort_by(|a, b| (&t(a).album, t(a).disc, t(a).no).cmp(&(&t(b).album, t(b).disc, t(b).no)).then_with(|| crate::items::natural(&a.path, &b.path)));
+            let n = trf!("{} şarkı", "{} songs", v.len());
+            cards.push(Card {
+                sub: if k.1.is_empty() { n } else { format!("{}  ·  {n}", k.1) },
+                title: k.0,
+                thumb: v[0].key(),
+                icon: "",
+                kind: Kind::Audio,
+                prog: 0.0,
+                go: Go::Songs(v.into_iter().cloned().collect(), albums),
+            });
+        }
+        (!cards.is_empty()).then(|| Row { title: title.into(), items: vec![], cards, aspect: 1.0, hero: false, x: 0.0 })
     }
     fn list_row(&self, title: &str, v: Vec<(String, String)>, add: bool) -> Row {
         let mut cards: Vec<Card> = v
@@ -143,8 +235,8 @@ impl App {
             })
             .collect();
         if add {
-            cards.push(Card { title: "Adres ekle".into(), sub: "M3U, HLS, RTSP…".into(), thumb: String::new(), icon: icons::PLUS, kind: Kind::Unknown, prog: 0.0, go: Go::Do(Act::OpenUrl) });
-            cards.push(Card { title: "Dosyadan aç".into(), sub: "M3U8, PLS, XSPF".into(), thumb: String::new(), icon: icons::OPEN, kind: Kind::Unknown, prog: 0.0, go: Go::Do(Act::Open) });
+            cards.push(Card { title: tr("Adres ekle", "Add address").into(), sub: "M3U, HLS, RTSP…".into(), thumb: String::new(), icon: icons::PLUS, kind: Kind::Unknown, prog: 0.0, go: Go::Do(Act::OpenUrl) });
+            cards.push(Card { title: tr("Dosyadan aç", "Open from file").into(), sub: "M3U8, PLS, XSPF".into(), thumb: String::new(), icon: icons::OPEN, kind: Kind::Unknown, prog: 0.0, go: Go::Do(Act::Open) });
         }
         Row { title: title.into(), items: vec![], cards, aspect: 16.0 / 9.0, hero: false, x: 0.0 }
     }
@@ -156,27 +248,35 @@ impl App {
         let folders = |v: &[Item], a: f32| by_folder(v).into_iter().take(60).map(|(n, v)| self.item_row(&n, v, a, 40)).collect::<Vec<_>>();
         match self.home.tab {
             0 => {
-                rows.push(self.item_row("İzlemeye devam et", self.store.continuing(), w, 20));
-                rows.push(self.item_row("Son videolar", head(&l.videos, 60), w, 24));
-                rows.push(self.item_row("Son fotoğraflar", head(&l.photos, 200), p, 30));
-                rows.push(self.item_row("Belgeler", head(&l.docs, 100), 3.0 / 4.0, 24));
-                rows.push(self.item_row("Müzik", head(&l.music, 100), m, 24));
-                rows.push(self.item_row("Son açılan yayınlar", self.store.recent_streams(), w, 20));
-                rows.push(Some(self.list_row("TV ve listeler", self.store.lists.clone(), true)));
+                rows.push(self.item_row(tr("İzlemeye devam et", "Continue watching"), self.store.continuing(), w, 20));
+                rows.push(self.item_row(tr("Son videolar", "Recent videos"), head(&l.videos, 60), w, 24));
+                rows.push(self.item_row(tr("Son fotoğraflar", "Recent photos"), head(&l.photos, 200), p, 30));
+                rows.push(self.item_row(tr("Belgeler", "Documents"), head(&l.docs, 100), 3.0 / 4.0, 24));
+                rows.push(self.item_row(tr("Müzik", "Music"), head(&l.music, 100), m, 24));
+                rows.push(self.item_row(tr("Son açılan yayınlar", "Recently opened streams"), self.store.recent_streams(), w, 20));
+                rows.push(Some(self.list_row(tr("TV ve listeler", "TV and lists"), self.store.lists.clone(), true)));
             }
             1 => {
-                rows.push(self.item_row("İzlemeye devam et", self.store.continuing(), w, 20));
+                rows.push(self.item_row(tr("İzlemeye devam et", "Continue watching"), self.store.continuing(), w, 20));
                 rows.extend(folders(&l.videos, w));
             }
-            2 => rows.extend(folders(&l.photos, p)),
-            3 => rows.extend(folders(&l.music, m)),
+            2 => {
+                rows.push(Some(Row { title: tr("Albümler ve zaman çizelgesi", "Albums and timeline").into(), items: vec![], cards: self.shelf_row(), aspect: p, hero: false, x: 0.0 }));
+                rows.extend(folders(&l.photos, p))
+            }
+            3 => {
+                rows.push(self.item_row(tr("Son eklenenler", "Recently added"), head(&l.music, 100), m, 24));
+                rows.push(self.group_row(tr("Albümler", "Albums"), true));
+                rows.push(self.group_row(tr("Sanatçılar", "Artists"), false));
+                rows.extend(folders(&l.music, m))
+            }
             crate::ayar::TAB => {}
             _ => {
-                rows.push(Some(self.list_row("Listelerim", self.store.lists.clone(), true)));
-                rows.push(self.item_row("Son açılan yayınlar", self.store.recent_streams(), w, 20));
+                rows.push(Some(self.list_row(tr("Listelerim", "My lists"), self.store.lists.clone(), true)));
+                rows.push(self.item_row(tr("Son açılan yayınlar", "Recently opened streams"), self.store.recent_streams(), w, 20));
                 if !l.lists.is_empty() {
                     let v = l.lists.iter().map(|i| (i.title.clone(), i.key())).collect();
-                    rows.push(Some(self.list_row("Bilgisayardaki listeler", v, false)));
+                    rows.push(Some(self.list_row(tr("Bilgisayardaki listeler", "Lists on this computer"), v, false)));
                 }
             }
         }
@@ -190,7 +290,7 @@ impl App {
         };
         let mut seen = std::collections::HashSet::new();
         top.retain(|i| seen.insert(i.key()));
-        if let Some(mut r) = self.item_row("Öne çıkanlar", top, w, 5) {
+        if let Some(mut r) = self.item_row(tr("Öne çıkanlar", "Featured"), top, w, 5) {
             r.cards.retain(|c| matches!(c.go, Go::Item(_)));
             r.hero = true;
             rows.insert(0, r);
@@ -224,6 +324,14 @@ impl App {
                 let (v, n) = (row.items.clone(), row.title.clone());
                 self.browse_list(v, n)
             }
+            Go::Songs(v, true) => {
+                let n = card.title.clone();
+                self.play_items(v, 0, n)
+            }
+            Go::Songs(v, false) => {
+                let n = card.title.clone();
+                self.browse_list(v, n)
+            }
             Go::List(s) => self.open_list(&s),
             Go::Do(a) => self.act(a),
         }
@@ -237,15 +345,14 @@ impl App {
             return;
         };
         match (go, item) {
-            (Go::List(s), _) => self.store.remove_list(&s),
+            (Go::List(s), _) => drop(self.store.remove_list(&s)),
             (_, Some(k)) if self.store.seen.contains_key(&k) => {
-                self.store.seen.remove(&k);
-                self.store.save_seen();
+                let _ = self.store.forget(&k);
             }
             _ => return,
         }
         self.build_rows();
-        self.say(format!("{title} listeden çıkarıldı"));
+        self.say(trf!("{title} listeden çıkarıldı", "{title} removed from the list"));
     }
     pub fn can_forget(&self) -> bool {
         self.focus_card().is_some_and(|c| match &c.go {
@@ -295,7 +402,10 @@ impl App {
         }
         self.g.begin_ui();
         self.g.soft = false;
-        if dark {
+        if self.g.theme.hc {
+            let c = self.g.theme.canvas;
+            self.g.rect(full, c);
+        } else if dark {
             self.g.fade_v(full, BLACK.a(0.26), BLACK.a(0.55));
         } else {
             self.g.fade_v(full, WHITE.a(0.42), WHITE.a(0.62));
@@ -405,7 +515,7 @@ impl App {
     fn home_frame(&mut self, left: f32, vw: f32, w: f32, h: f32, side: f32, wide: bool, hu: f32) {
         self.home_side(h, side, wide, hu);
         let t = Ts::new(24.0 * hu, 700);
-        self.g.text(TABS[self.home.tab], r(left, 12.0 * hu, vw * 0.6, 38.0 * hu), t, self.ink(0.97));
+        self.g.text(late(TABS[self.home.tab]), r(left, 12.0 * hu, vw * 0.6, 38.0 * hu), t, self.ink(0.97));
         let now = fmt_date(SystemTime::now());
         let clock = now.rsplit(' ').next().unwrap_or("").to_string();
         let ri = if self.mac() { 26.0 } else { self.insets().1 };
@@ -413,11 +523,11 @@ impl App {
     }
     /// Sayfa zeminindeki yazı rengi: açık temada siyah, koyuda beyaz.
     fn ink(&self, a: f32) -> C {
-        if self.g.theme.dark { WHITE.a(a) } else { BLACK.a(a * 0.9) }
+        if self.g.theme.hc { self.g.theme.text.fade(if a < 0.5 { a } else { 1.0 }) } else if self.g.theme.dark { WHITE.a(a) } else { BLACK.a(a * 0.9) }
     }
     /// Odak halkası: beyaz zeminde de seçilsin diye açık temada vurgu rengi.
     pub fn halo(&self, a: f32) -> C {
-        if self.g.theme.dark { WHITE.a(a) } else { self.g.theme.accent.fade(a) }
+        if self.g.theme.dark && !self.g.theme.hc { WHITE.a(a) } else { self.g.theme.accent.fade(a) }
     }
     fn home_empty(&mut self, left: f32, vw: f32, h: f32) {
         let scan = self.home.scanning && !self.home.scanned;
@@ -428,14 +538,14 @@ impl App {
             self.thumb_key(crate::ui::LOGO, Kind::Unknown, r(a.cx() - s / 2.0, a.y - s - 26.0, s, s), 0.0, 1.0, false);
         }
         self.g.panel(a, 24.0, 1.0, true);
-        let (t, s) = if scan { ("Kitaplık hazırlanıyor", "Resimler, Videolar ve Müzik klasörleriniz okunuyor.") } else { ("Burada henüz bir şey yok", "Dosya açın, kitaplığa klasör ekleyin ya da dosyaları buraya sürükleyin.") };
+        let (t, s) = if scan { (tr("Kitaplık hazırlanıyor", "Preparing your library"), tr("Resimler, Videolar ve Müzik klasörleriniz okunuyor.", "Reading your Pictures, Videos and Music folders.")) } else { (tr("Burada henüz bir şey yok", "Nothing here yet"), tr("Dosya açın, kitaplığa klasör ekleyin ya da dosyaları buraya sürükleyin.", "Open a file, add a folder to the library, or drag files here.")) };
         self.g.text(t, r(a.x, a.y + 26.0, a.w, 28.0), Ts::new(19.0, 700).c(), self.ink(0.95));
         self.g.text(s, r(a.x + 20.0, a.y + 58.0, a.w - 40.0, 40.0), Ts::new(13.0, 400).c().wrap(), self.ink(0.68));
         if scan {
             self.spinner(a.cx(), a.y + 126.0, 13.0);
         } else {
-            self.pill(r(a.cx() - 156.0, a.y + 112.0, 150.0, 38.0), icons::OPEN, "Dosya aç", Act::Open, true, 1.0);
-            self.pill(r(a.cx() + 6.0, a.y + 112.0, 150.0, 38.0), icons::FOLDER_ADD, "Klasör ekle", Act::AddFolder, false, 1.0);
+            self.pill(r(a.cx() - 156.0, a.y + 112.0, 150.0, 38.0), icons::OPEN, tr("Dosya aç", "Open file"), Act::Open, true, 1.0);
+            self.pill(r(a.cx() + 6.0, a.y + 112.0, 150.0, 38.0), icons::FOLDER_ADD, tr("Klasör ekle", "Add folder"), Act::AddFolder, false, 1.0);
         }
     }
     /// Hap biçimli düğme: birincil olan beyaz, diğeri cam.
@@ -481,7 +591,7 @@ impl App {
         }
         let mut y = a.y + if wide { 28.0 * hu + 28.0 } else { 54.0 };
         let ih = 38.0 * hu;
-        for (i, t) in TABS.iter().enumerate() {
+        for (i, t) in TABS.iter().map(|t| late(t)).enumerate() {
             let c = r(a.x + 10.0, y, a.w - 20.0, ih);
             let act = Act::HomeTab(i);
             let on = self.home.tab == i;
@@ -512,10 +622,10 @@ impl App {
         }
         // alttaki eylemler
         let v = [
-            (icons::OPEN, "Dosya aç", Act::Open),
-            (icons::GLOBE, "Adres ya da liste", Act::OpenUrl),
-            (icons::FOLDER_ADD, "Klasör ekle", Act::AddFolder),
-            (if self.full { icons::UNFULL } else { icons::FULL }, "Tam ekran", Act::Full),
+            (icons::OPEN, tr("Dosya aç", "Open file"), Act::Open),
+            (icons::GLOBE, tr("Adres ya da liste", "Address or list"), Act::OpenUrl),
+            (icons::FOLDER_ADD, tr("Klasör ekle", "Add folder"), Act::AddFolder),
+            (if self.full { icons::UNFULL } else { icons::FULL }, tr("Tam ekran", "Full screen"), Act::Full),
         ];
         let eh = 34.0 * hu;
         let y0 = a.bottom() - 12.0 - v.len() as f32 * eh;
@@ -576,9 +686,9 @@ impl App {
         let by = a.bottom() - bh - 22.0;
         self.g.text(&title, r(x, by - 66.0 * u, a.w - 56.0, 36.0 * u), Ts::new(27.0 * u, 700), WHITE);
         let part = prog > 0.02 && prog < 0.95;
-        let s = if part { format!("{sub}  ·  %{:.0} izlendi", prog * 100.0) } else { sub };
+        let s = if part { trf!("{sub}  ·  %{:.0} izlendi", "{sub}  ·  {:.0}% watched", prog * 100.0) } else { sub };
         self.g.text(&s, r(x, by - 31.0 * u, a.w - 56.0, 20.0 * u), Ts::new(13.5 * u, 500), WHITE.a(0.76));
-        let label = if kind.is_image() { "Görüntüle" } else if part { "Devam et" } else { "Oynat" };
+        let label = if kind.is_image() { tr("Görüntüle", "View") } else if part { tr("Devam et", "Resume") } else { tr("Oynat", "Play") };
         self.pill(r(x, by, 136.0 * u, bh), if kind.is_image() { icons::IMAGE } else { icons::PLAY }, label, act, true, 1.0);
         // sayfa noktaları
         if n > 1 {
@@ -658,17 +768,24 @@ impl App {
         self.load_items(v, 0, Source::List(name));
         self.browse();
     }
-    fn refilter(&mut self) {
+    pub fn refilter(&mut self) {
         if !std::mem::take(&mut self.home.dirty) {
             return;
         }
-        let q = self.home.query.text.to_lowercase();
+        let hit = self.searcher();
+        let time = self.source == Source::Time;
+        // Silme ya da taşımadan sonra tek kalan fotoğraf artık benzer değildir.
+        let mut left: HashMap<usize, usize> = HashMap::new();
+        if self.source == Source::Alike {
+            self.items.iter().filter_map(|i| self.alike.at(&i.path)).for_each(|g| *left.entry(g).or_default() += 1);
+        }
+        let many = |i: usize| self.source != Source::Alike || self.alike.at(&self.items[i].path).is_some_and(|g| left[&g] > 1);
         let mut m: HashMap<&str, usize> = HashMap::new();
         let mut order: Vec<&str> = vec![];
         let list = self.items.iter().any(|i| !i.group.is_empty() && i.url);
-        let name = |i: &Item| -> usize { if i.kind == Kind::Pdf { 3 } else if i.kind.is_image() { 0 } else if i.kind == Kind::Audio { 2 } else { 1 } };
+        let name = |i: &Item| -> usize { if i.kind.paged() { 3 } else if i.kind.is_image() { 0 } else if i.kind == Kind::Audio { 2 } else { 1 } };
         const KN: [&str; 4] = ["Fotoğraflar", "Videolar", "Müzik", "Belgeler"];
-        let gof = |i: &'_ Item| -> String { if list { if i.group.is_empty() { "Diğer".into() } else { i.group.clone() } } else { KN[name(i)].into() } };
+        let gof = |i: &'_ Item| -> String { if list { if i.group.is_empty() { tr("Diğer", "Other").into() } else { i.group.clone() } } else if time { self.month_of(i) } else { late(KN[name(i)]).into() } };
         let gs: Vec<String> = self.items.iter().map(gof).collect();
         for g in &gs {
             *m.entry(g).or_insert_with(|| {
@@ -676,7 +793,7 @@ impl App {
                 0
             }) += 1;
         }
-        let mut groups = vec![("Tümü".to_string(), self.items.len())];
+        let mut groups = vec![(tr("Tümü", "All").to_string(), self.items.len())];
         if order.len() > 1 {
             groups.extend(order.iter().map(|g| (g.to_string(), m[g])));
         }
@@ -686,8 +803,12 @@ impl App {
         let sel = (self.home.group > 0).then(|| groups[self.home.group].0.clone());
         self.home.vis = (0..self.items.len())
             .filter(|i| sel.as_ref().is_none_or(|s| s == &gs[*i]))
-            .filter(|i| q.is_empty() || self.items[*i].title.to_lowercase().contains(&q))
+            .filter(|i| many(*i))
+            .filter(|i| self.home.stars == 0 || self.rates.get(&self.items[*i].path) >= self.home.stars)
+            .filter(|i| hit(self, &self.items[*i]))
             .collect();
+        self.home.lay.clear();
+        self.home.drop_unseen(&self.items);
         self.home.groups = groups;
         if !self.home.vis.contains(&self.home.sel) {
             self.home.sel = self.home.vis.first().copied().unwrap_or(0);
@@ -724,15 +845,24 @@ impl App {
         let rh = th + 40.0;
         self.home.cols = cols;
         let n = self.home.vis.len();
-        let rows = n.div_ceil(cols);
+        if self.home.lay.is_empty() || self.home.lay_for != (cols, rh.to_bits()) {
+            self.home.lay = lines(n, cols, rh, |i| self.section(self.home.vis[i]));
+            self.home.lay_for = (cols, rh.to_bits());
+        }
+        let lay = std::mem::take(&mut self.home.lay);
+        let tall = |l: &Line| if l.head.is_some() { HEAD } else { rh };
+        let total = lay.last().map_or(0.0, |l| l.y + tall(l));
         let top = TOP + 12.0;
         let view = h - top;
-        self.home.max_by = (rows as f32 * rh + 16.0 - view).max(0.0);
+        self.home.max_by = (total + 16.0 - view).max(0.0);
         if std::mem::take(&mut self.home.reveal) {
             if let Some(p) = self.home.vis.binary_search(&self.home.sel).ok() {
-                let y = (p / cols) as f32 * rh;
+                let l = lay.partition_point(|l| l.at <= p) - 1;
+                // İlk satıra gelince bölüm başlığı da görünür.
+                let up = if l > 0 && lay[l - 1].head.is_some() { HEAD } else { 0.0 };
+                let y = lay[l].y;
                 let t = self.home.tby;
-                self.home.tby = if y < t { y } else if y + rh > t + view { y + rh - view + 8.0 } else { t };
+                self.home.tby = if y - up < t { y - up } else if y + rh > t + view { y + rh - view + 8.0 } else { t };
                 if (self.home.tby - self.home.by).abs() > view * 2.0 {
                     self.home.by = self.home.tby.clamp(0.0, self.home.max_by);
                 }
@@ -746,12 +876,14 @@ impl App {
         let by = self.home.by;
         self.g.clip(r(0.0, TOP, w, h - TOP));
         let n0 = self.hot.len();
-        let lo = ((by - 12.0) / rh).floor().max(0.0) as usize;
-        let hi = (((by + view) / rh).ceil() as usize).min(rows);
-        for row in lo..hi {
-            for c in 0..cols {
-                let Some(&i) = self.home.vis.get(row * cols + c) else { break };
-                let a = r(x0 + c as f32 * (tw + gap), top + row as f32 * rh - by, tw, th);
+        let lo = lay.partition_point(|l| l.y + tall(l) < by - 12.0);
+        for l in lay[lo..].iter().take_while(|l| l.y < by + view) {
+            if let Some(k) = l.head {
+                self.section_head(k, r(x0, top + l.y - by, gw, HEAD));
+            }
+            for c in 0..l.n {
+                let i = self.home.vis[l.at + c];
+                let a = r(x0 + c as f32 * (tw + gap), top + l.y - by, tw, th);
                 let act = Act::Pick(i);
                 let hv = self.hov(r(a.x, a.y, a.w, rh - 6.0), &act).min(1.0);
                 let sel = self.home.sel == i;
@@ -784,11 +916,21 @@ impl App {
                     self.g.ring(a.inset(-3.5), 12.5, ac, 2.5);
                 }
                 self.g.text(&title, r(a.x + 2.0, a.bottom() + 6.0, a.w - 4.0, 20.0), Ts::new(12.0, if sel { 600 } else { 400 }).c(), if sel { tc } else { dc });
+                self.paint_marks(i, a, hv);
+                if self.source == Source::Alike && self.alike.best(&self.items[i].path) {
+                    let t = tr("Öneri", "Suggested");
+                    let bw = self.g.measure(t, Ts::new(11.5, 600), 200.0).0 + 18.0;
+                    let b = r(a.right() - bw - 8.0, a.y + 9.0, bw, 22.0);
+                    self.g.round(b, 11.0, C::hex(0x1f8a4c));
+                    self.g.text(t, b, Ts::new(11.5, 600).c(), WHITE);
+                }
                 self.hot(r(a.x, a.y, a.w, rh - 6.0), act, "");
+                self.mark_hot(i, a);
             }
         }
+        self.home.lay = lay;
         if n == 0 {
-            self.g.text("Eşleşen öğe yok", r(x0, h * 0.45, gw, 28.0), Ts::new(16.0, 600).c(), dc);
+            self.g.text(tr("Eşleşen öğe yok", "No matching items"), r(x0, h * 0.45, gw, 28.0), Ts::new(16.0, 600).c(), dc);
         }
         if self.home.max_by > 0.0 {
             let bh = (view * view / (view + self.home.max_by)).max(36.0);
@@ -817,8 +959,8 @@ impl App {
                 self.g.round(a, 10.0, if on { ac } else { fl.fade(hv) });
                 let cs = c.to_string();
                 let cw = self.g.measure(&cs, Ts::new(11.5, 400), 100.0).0;
-                self.g.text(&g, r(a.x + 11.0, a.y, a.w - 30.0 - cw, a.h), Ts::new(13.0, if on { 600 } else { 400 }), if on { WHITE } else { tc });
-                self.g.text(&cs, r(a.x, a.y, a.w - 10.0, a.h), Ts::new(11.5, 400).r(), if on { WHITE.a(0.8) } else { dc });
+                self.g.text(&g, r(a.x + 11.0, a.y, a.w - 30.0 - cw, a.h), Ts::new(13.0, if on { 600 } else { 400 }), if on { self.g.theme.on } else { tc });
+                self.g.text(&cs, r(a.x, a.y, a.w - 10.0, a.h), Ts::new(11.5, 400).r(), if on { self.g.theme.on.fade(0.8) } else { dc });
                 self.hot(a, act, "");
             }
             self.g.unclip();
@@ -834,13 +976,22 @@ impl App {
         let (li, ri) = self.insets();
         let mut v: Vec<(&'static str, Act, &'static str, bool)> = vec![];
         if matches!(self.source, Source::Folder(_)) && w > 560.0 {
-            v.push((icons::SORT, Act::Menu(Menu::Sort), "Sırala", false));
+            v.push((icons::SORT, Act::Menu(Menu::Sort), tr("Sırala", "Sort"), false));
+        }
+        if self.shelf_key().is_some() {
+            v.push((icons::MORE, Act::Menu(Menu::Shelf), if matches!(self.source, Source::Tag(_)) { tr("Etiket seçenekleri", "Tag options") } else { tr("Albüm seçenekleri", "Album options") }, false));
+        }
+        if !chan && w > 480.0 {
+            v.push((icons::FUNNEL, Act::Menu(Menu::Filter), tr("Tarih, makine, etiket ve puana göre süz", "Filter by date, camera, tag and rating"), self.home.stars > 0));
+        }
+        if !chan && w > 720.0 && self.source != Source::Alike {
+            v.push((icons::STACK, Act::Al(Al::Alike), tr("Aynı ve benzer fotoğrafları bul", "Find identical and similar photos"), false));
         }
         if w > 640.0 {
-            v.push((icons::SAVE, Act::SaveList, "Oynatma listesi olarak kaydet", false));
-            v.push((icons::GLOBE, Act::OpenUrl, "Adres ya da liste aç", false));
+            v.push((icons::SAVE, Act::SaveList, tr("Oynatma listesi olarak kaydet", "Save as playlist"), false));
+            v.push((icons::GLOBE, Act::OpenUrl, tr("Adres ya da liste aç", "Open address or list"), false));
         }
-        v.push((icons::OPEN, Act::Open, "Dosya aç", false));
+        v.push((icons::OPEN, Act::Open, tr("Dosya aç", "Open file"), false));
         let rx = self.capsule(w - ri, v, None, 1.0);
         let sw = 220f32.min(rx - li - 210.0);
         let mut end = rx;
@@ -849,26 +1000,32 @@ impl App {
             self.g.panel(a, 19.0, 1.0, true);
             if self.home.search_on {
                 let f = self.home.query.clone();
-                self.field(a.inset(3.0), &f, "Ara", true);
+                self.field(a.inset(3.0), &f, tr("Ara", "Search"), true);
             } else {
                 self.g.text(icons::SEARCH, r(a.x + 10.0, a.y, 22.0, a.h), Ts::icon(16.0), dc);
-                self.g.text("Ara", r(a.x + 38.0, a.y, a.w - 46.0, a.h), Ts::new(13.0, 500), dc);
+                self.g.text(tr("Ara", "Search"), r(a.x + 38.0, a.y, a.w - 46.0, a.h), Ts::new(13.0, 500), dc);
             }
             self.hot(a, Act::Search, "");
             end = a.x;
         }
         let name = match &self.source {
             Source::Folder(d) => file_name(d),
-            Source::List(n) => n.clone(),
-            Source::None => "Dosyalar".into(),
+            Source::List(n) | Source::Album(n) => n.clone(),
+            Source::Tag(n) => format!("# {n}"),
+            Source::Time => tr("Zaman çizelgesi", "Timeline").into(),
+            Source::Alike => tr("Benzer fotoğraflar", "Similar photos").into(),
+            Source::None => tr("Dosyalar", "Files").into(),
         };
-        let cnt = if n == self.items.len() { format!("{n} öğe") } else { format!("{n} / {} öğe", self.items.len()) };
+        let cnt = if n == self.items.len() { trf!("{n} öğe", "{n} items") } else { trf!("{n} / {} öğe", "{n} / {} items", self.items.len()) };
+        let (done, all) = self.book.prog;
+        let cnt = if self.book.busy() && done < all && !chan { trf!("{cnt}  ·  tarihler okunuyor {done}/{all}", "{cnt}  ·  reading dates {done}/{all}") } else { cnt };
         let tw = self.g.measure(&name, Ts::new(13.0, 600), 600.0).0.max(self.g.measure(&cnt, Ts::new(11.0, 400), 600.0).0);
         let a = r(li, 7.0, (tw + 64.0).min(end - li - 12.0), 38.0);
         self.g.panel(a, 19.0, 1.0, true);
         self.logo_btn(r(a.x + 4.0, a.y + 3.0, 34.0, 32.0), 1.0);
         self.g.text(&name, r(a.x + 44.0, a.y + 4.0, a.w - 56.0, 17.0), Ts::new(13.0, 600), tc);
         self.g.text(&cnt, r(a.x + 44.0, a.y + 20.0, a.w - 56.0, 14.0), Ts::new(11.0, 400), dc);
+        self.paint_picked();
     }
 
     // ---------------------------------------------------------------- girdi
@@ -929,6 +1086,38 @@ impl App {
             _ => {}
         }
     }
+    /// Izgarada `d` satır aşağı ya da yukarı, aynı sütun; başlıklar satır sayılmaz.
+    fn row_step(&self, at: usize, d: i32) -> i32 {
+        let v: Vec<&Line> = self.home.lay.iter().filter(|l| l.n > 0).collect();
+        if v.is_empty() {
+            return at as i32;
+        }
+        let l = v.partition_point(|l| l.at <= at).max(1) - 1;
+        let to = v[(l as i32 + d).clamp(0, v.len() as i32 - 1) as usize];
+        (to.at + (at - v[l].at).min(to.n - 1)) as i32
+    }
+    fn section_head(&mut self, k: i64, a: R) {
+        let (t, sub, tip, act) = self.section_name(k);
+        let hv = self.hov(a, &act).min(1.0);
+        let (tc, ac) = (self.ink(0.92), self.g.theme.accent);
+        let s = Ts::new(15.0, 700);
+        let w = self.g.measure(&t, s, a.w).0;
+        self.g.text(&t, r(a.x + 2.0, a.y + 8.0, w + 6.0, 28.0), s, tc);
+        let mut x = a.x + w + 16.0;
+        if !sub.is_empty() {
+            let (s, dc) = (Ts::new(12.5, 400), self.ink(0.66));
+            let sw = self.g.measure(&sub, s, 2000.0).0.min((a.right() - x - 120.0).max(40.0));
+            self.g.text(&sub, r(x, a.y + 9.0, sw + 4.0, 28.0), s, dc);
+            x += sw + 16.0;
+        }
+        // Yan yana açma her zaman görünür; gün seçimi yalnız üstüne gelince.
+        let k = if sub.is_empty() { hv } else { 1.0 };
+        if k > 0.0 {
+            self.g.text(tip, r(x, a.y + 9.0, 140.0, 28.0), Ts::new(12.0, 600), ac.fade(k));
+        }
+        let tw = self.g.measure(tip, Ts::new(12.0, 600), 200.0).0;
+        self.hot(r(a.x, a.y + 6.0, (x - a.x + tw).min(a.w), 32.0), act, "");
+    }
     fn browse_key(&mut self, vk: u16) {
         let n = self.home.vis.len() as i32;
         if vk == 0x08 {
@@ -938,20 +1127,31 @@ impl App {
             return;
         }
         let at = self.home.vis.binary_search(&self.home.sel).unwrap_or(0) as i32;
-        let c = self.home.cols.max(1) as i32;
         let to = match vk {
             0x25 => at - 1,
             0x27 => at + 1,
-            0x26 => at - c,
-            0x28 => if at + c >= n && at / c < (n - 1) / c { n - 1 } else { at + c },
-            0x21 => (at - c * 4).max(at % c),
-            0x22 => (at + c * 4).min(n - 1),
+            0x26 => self.row_step(at as usize, -1),
+            0x28 => self.row_step(at as usize, 1),
+            0x21 => self.row_step(at as usize, -4),
+            0x22 => self.row_step(at as usize, 4),
             0x24 => 0,
             0x23 => n - 1,
-            0x0D | 0x20 => return self.act(Act::Pick(self.home.sel)),
+            0x0D | 0x20 => {
+                self.mods = (false, false);
+                self.home.sels.clear();
+                return self.act(Act::Pick(self.home.sel));
+            }
+            0x2D => return self.act(Act::Mark(self.home.sel)),
+            0x2E => return self.delete(),
             _ => return,
         };
-        if to >= 0 && to < n {
+        if to >= 0 && to < n && self.mods.1 {
+            if self.home.sels.is_empty() {
+                self.home.anchor = self.home.sel;
+            }
+            self.select(self.home.vis[to as usize], true);
+            self.home.reveal = true;
+        } else if to >= 0 && to < n {
             self.home.sel = self.home.vis[to as usize];
             self.home.reveal = true;
         }

@@ -1,4 +1,6 @@
 //! Medya merkezinin Ayarlar sayfası: cam kartlar, fare, klavye ve oyun koluyla gezilir.
+use crate::dil::{late, tr};
+use crate::trf;
 use crate::app::*;
 use crate::gfx::*;
 use crate::icons;
@@ -6,7 +8,7 @@ use crate::ui::{b, bo, ease, Btn, RENDER};
 
 /// Kenar çubuğundaki sırası.
 pub const TAB: usize = 5;
-const CARDS: usize = 5;
+const CARDS: usize = 6;
 const PAD: f32 = 20.0;
 
 impl App {
@@ -22,11 +24,12 @@ impl App {
     }
     fn set_card(&mut self, i: usize, x: f32, y: f32, w: f32) -> f32 {
         let (icon, title, hue) = [
-            (icons::PALETTE, "Görünüm", (0x5e8bffu32, 0x3a5bffu32)),
-            (icons::FOLDER, "Kitaplık", (0xffb04c, 0xff7a1a)),
-            (icons::PLAY, "Oynatma", (0x4cd9a0, 0x12a874)),
-            (icons::CC, "Altyazı", (0xb86bff, 0x7d3cff)),
-            (icons::APP, "Better ve Windows", (0x9a9aa6, 0x6b6b78)),
+            (icons::PALETTE, tr("Görünüm", "Appearance"), (0x5e8bffu32, 0x3a5bffu32)),
+            (icons::FOLDER, tr("Kitaplık", "Library"), (0xffb04c, 0xff7a1a)),
+            (icons::PLAY, tr("Oynatma", "Playback"), (0x4cd9a0, 0x12a874)),
+            (icons::CC, tr("Altyazı", "Subtitles"), (0xb86bff, 0x7d3cff)),
+            (icons::APP, tr("Better ve Windows", "Better and Windows"), (0x9a9aa6, 0x6b6b78)),
+            (icons::UPDATE, tr("Güncelleme", "Updates"), (0x4cc3ff, 0x1283f0)),
         ][i];
         let s = r(x, y, 28.0, 28.0);
         self.g.fade_r(s, 7.5, C::hex(hue.0), C::hex(hue.1));
@@ -37,17 +40,31 @@ impl App {
         match i {
             0 => {
                 let t = self.st.num("tema", 0.0) as u8;
-                let v: Vec<Btn> = ["Sistem", "Açık", "Koyu"].iter().enumerate().map(|(i, n)| bo(*n, Act::Theme(i as u8), t == i as u8)).collect();
-                y = self.set_seg(x, y, w, "Tema", &v);
+                let v: Vec<Btn> = [tr("Sistem", "System"), tr("Açık", "Light"), tr("Koyu", "Dark")].iter().enumerate().map(|(i, n)| bo(*n, Act::Theme(i as u8), t == i as u8)).collect();
+                y = self.set_seg(x, y, w, tr("Tema", "Theme"), &v);
+                let q = self.st.num("dil", 0.0) as i32;
+                let v: Vec<Btn> = [tr("Sistem", "System"), "Türkçe", "English"].iter().enumerate().map(|(i, n)| bo(*n, Act::Set("dil", i as i32), q == i as i32)).collect();
+                y = self.set_seg(x, y, w, tr("Dil", "Language"), &v);
                 let m = self.mac();
-                y = self.set_seg(x, y, w, "Pencere düğmeleri", &[bo("Solda", Act::Set("dugme_solda", 1), m), bo("Sağda", Act::Set("dugme_solda", 0), !m)]);
+                y = self.set_seg(x, y, w, tr("Pencere düğmeleri", "Window buttons"), &[bo(tr("Solda", "Left"), Act::Set("dugme_solda", 1), m), bo(tr("Sağda", "Right"), Act::Set("dugme_solda", 0), !m)]);
                 let s = self.strip;
-                self.p_toggle(x, y, w, "Fotoğraflarda film şeridi", s, Act::StripBar)
+                y = self.p_toggle(x, y, w, tr("Fotoğraflarda film şeridi", "Filmstrip in photos"), s, Act::StripBar);
+                let on = self.st.num("ekran_rengi", 1.0) > 0.0;
+                self.p_toggle(x, y, w, tr("Renkleri ekran profiline uydur", "Match colors to the display profile"), on, Act::Set("ekran_rengi", !on as i32))
             }
             1 => {
                 let l = &self.home.lib;
-                let n = if self.home.scanning { "Klasörler taranıyor…".to_string() } else { format!("{} fotoğraf, {} video, {} müzik, {} belge", l.photos.len(), l.videos.len(), l.music.len(), l.docs.len()) };
+                let n = if self.home.scanning { tr("Klasörler taranıyor…", "Scanning folders…").to_string() } else { trf!("{} fotoğraf, {} video, {} müzik, {} belge", "{} photos, {} videos, {} songs, {} documents", l.photos.len(), l.videos.len(), l.music.len(), l.docs.len()) };
+                let n = if l.full { trf!("{n}. Kitaplık en çok {} dosya gösterir; kalanına klasörü açarak bakabilirsiniz.", "{n}. The library shows up to {} files; open the folder to see the rest.", crate::library::LIMIT) } else { n };
                 y = self.p_note(x, y, w, &n);
+                let (done, all) = self.book.prog;
+                let reading = self.book.busy() && done < all;
+                if reading {
+                    y = self.p_note(x, y, w, &trf!("Çekim tarihleri okunuyor: {done} / {all}", "Reading photo dates: {done} / {all}"));
+                }
+                if reading || self.home.scanning {
+                    y = self.p_btns(x, y, w, &[b(tr("Taramayı durdur", "Stop scanning"), Act::Al(crate::album::Al::Stop))]);
+                }
                 let (t, d) = (self.g.theme.text, self.g.theme.dim);
                 let own = self.store.dirs.clone();
                 for (j, p) in crate::library::roots().into_iter().map(|p| (None, p)).chain(own.into_iter().enumerate().map(|(j, p)| (Some(j), p))) {
@@ -57,40 +74,40 @@ impl App {
                     self.g.text(&name, r(x + 30.0, y + 1.0, w - 116.0, 18.0), Ts::new(12.5, 600), t);
                     self.g.text(&p.display().to_string(), r(x + 30.0, y + 18.0, w - 116.0, 15.0), Ts::new(11.0, 400), d);
                     match j {
-                        Some(j) => self.tbtn(r(x + w - 76.0, y + 4.0, 76.0, 28.0), "Çıkar", Act::DropDir(j), false, false),
+                        Some(j) => self.tbtn(r(x + w - 76.0, y + 4.0, 76.0, 28.0), tr("Çıkar", "Remove"), Act::DropDir(j), false, false),
                         None => self.g.text("Windows", r(x + w - 76.0, y + 4.0, 76.0, 28.0), Ts::new(11.5, 400).r(), d),
                     }
                     y += 42.0;
                 }
-                y = self.p_btns(x, y + 2.0, w, &[b("Klasör ekle…", Act::AddFolder), b("Yeniden tara", Act::Rescan)]);
+                y = self.p_btns(x, y + 2.0, w, &[b(tr("Klasör ekle…", "Add folder…"), Act::AddFolder), b(tr("Yeniden tara", "Rescan"), Act::Rescan)]);
                 let sure = self.home.sure;
-                let l = if sure { "Emin misiniz? Geçmişi temizle" } else { "İzleme geçmişini temizle…" };
+                let l = if sure { tr("Emin misiniz? Geçmişi temizle", "Are you sure? Clear history") } else { tr("İzleme geçmişini temizle…", "Clear watch history…") };
                 self.p_btns(x, y, w, &[bo(l, Act::ClearSeen, sure)])
             }
             2 => {
                 let q = self.st.num("isleme", 1.0) as usize;
-                let v: Vec<Btn> = RENDER.iter().enumerate().map(|(i, n)| bo(*n, Act::Set("isleme", i as i32), q == i)).collect();
-                y = self.set_seg(x, y, w, "Görüntü işleme", &v);
-                for (l, k, d) in [("Ekran kartıyla çöz", "donanim", 1.0), ("Bitince sıradakine geç", "siradaki", 1.0), ("Ses düzeyini dengele (gece modu)", "ses_esitle", 0.0), ("Kanal logolarını indir", "logolar", 1.0)] {
+                let v: Vec<Btn> = RENDER.iter().enumerate().map(|(i, n)| bo(late(n), Act::Set("isleme", i as i32), q == i)).collect();
+                y = self.set_seg(x, y, w, tr("Görüntü işleme", "Video rendering"), &v);
+                for (l, k, d) in [(tr("Ekran kartıyla çöz", "Decode on the graphics card"), "donanim", 1.0), (tr("Bitince sıradakine geç", "Play next when finished"), "siradaki", 1.0), (tr("Ses düzeyini dengele (gece modu)", "Even out loudness (night mode)"), "ses_esitle", 0.0), (tr("Kanal logolarını indir", "Download channel logos"), "logolar", 1.0), (tr("Müzikte hareketli ses çubukları", "Moving sound bars in music"), "tayf", 1.0)] {
                     let on = self.on(k, d);
                     y = self.p_toggle(x, y, w, l, on, Act::Set(k, !on as i32));
                 }
                 let s = self.st.num("slayt", 4.0) as i32;
-                let v: Vec<Btn> = [2, 4, 8, 15].iter().map(|n| bo(format!("{n} sn"), Act::Set("slayt", *n), s == *n)).collect();
-                self.set_seg(x, y + 6.0, w, "Slayt süresi", &v)
+                let v: Vec<Btn> = [2, 4, 8, 15].iter().map(|n| bo(trf!("{n} sn", "{n} s"), Act::Set("slayt", *n), s == *n)).collect();
+                self.set_seg(x, y + 6.0, w, tr("Slayt süresi", "Slide duration"), &v)
             }
             3 => self.subs_look(x, y - 10.0, w),
+            5 => self.update_card(x, y, w),
             _ => {
-                y = self.p_note(x, y, w, "Fotoğraf ve videoların çift tıklayınca Better'da açılması için Windows'ta varsayılan uygulama olarak seçin.");
-                y = self.p_btns(x, y, w, &[b("Varsayılan uygulama yap…", Act::Register), b("Klavye kısayolları", Act::Help)]);
-                self.p_note(x, y + 2.0, w, concat!("Sürüm ", env!("CARGO_PKG_VERSION")))
+                y = self.p_note(x, y, w, tr("Fotoğraf ve videoların çift tıklayınca Better'da açılması için Windows'ta varsayılan uygulama olarak seçin.", "To open photos and videos in Better with a double-click, choose it as the default app in Windows."));
+                self.p_btns(x, y, w, &[b(tr("Varsayılan uygulama yap…", "Set as default app…"), Act::Register), b(tr("Klavye kısayolları", "Keyboard shortcuts"), Act::Help)])
             }
         }
     }
     pub fn paint_settings(&mut self, left: f32, top: f32, vw: f32, side: f32) {
         let (w, h) = self.g.size();
         let gap = 18.0;
-        let cols: &[&[usize]] = if vw >= 700.0 { &[&[0, 1, 4], &[3, 2]] } else { &[&[0, 1, 2, 3, 4]] };
+        let cols: &[&[usize]] = if vw >= 700.0 { &[&[0, 1, 5, 4], &[3, 2]] } else { &[&[0, 1, 2, 3, 5, 4]] };
         let cw = ((vw - gap * (cols.len() - 1) as f32) / cols.len() as f32).min(540.0);
         if self.home.set_h.len() != CARDS {
             self.home.set_h = vec![0.0; CARDS];

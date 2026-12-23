@@ -3,6 +3,7 @@ use crate::formats::{kind_of, Kind};
 use crate::items::{is_hidden, is_url, natural, Item};
 use crate::util::file_name;
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -13,8 +14,11 @@ pub struct Library {
     pub music: Vec<Item>,
     pub lists: Vec<Item>,
     pub docs: Vec<Item>,
+    /// Sınıra ulaşıldı: kitaplıkta daha çok dosya var.
+    pub full: bool,
+    pub stopped: bool,
 }
-const LIMIT: usize = 40_000;
+pub const LIMIT: usize = 40_000;
 
 /// Her zaman taranan klasörler. Sınamalarda kişisel klasörler yerine örnek klasör verilebilir.
 pub fn roots() -> Vec<PathBuf> {
@@ -35,7 +39,7 @@ pub fn default_dirs() -> Vec<PathBuf> {
     }
     v
 }
-pub fn scan(dirs: &[PathBuf]) -> Library {
+pub fn scan(dirs: &[PathBuf], stop: &std::sync::atomic::AtomicBool) -> Library {
     let mut l = Library::default();
     let mut seen = std::collections::HashSet::new();
     let mut stack: Vec<(PathBuf, u32)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
@@ -46,6 +50,11 @@ pub fn scan(dirs: &[PathBuf]) -> Library {
         }
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
+            if n >= LIMIT || stop.load(std::sync::atomic::Ordering::Relaxed) {
+                l.full = n >= LIMIT;
+                l.stopped = !l.full;
+                break;
+            }
             let Ok(m) = e.metadata() else { continue };
             if is_hidden(&m) {
                 continue;
@@ -66,7 +75,7 @@ pub fn scan(dirs: &[PathBuf]) -> Library {
                 Kind::Video => &mut l.videos,
                 Kind::Audio => &mut l.music,
                 Kind::Playlist => &mut l.lists,
-                Kind::Pdf => &mut l.docs,
+                Kind::Pdf | Kind::Comic => &mut l.docs,
                 Kind::Unknown => continue,
                 _ => &mut l.photos,
             };
@@ -83,7 +92,7 @@ pub fn scan(dirs: &[PathBuf]) -> Library {
             });
             n += 1;
         }
-        if n > LIMIT {
+        if l.full || l.stopped {
             break;
         }
     }
@@ -123,42 +132,78 @@ pub struct Store {
     pub lists: Vec<(String, String)>,
     pub dirs: Vec<PathBuf>,
 }
+type Seen = BTreeMap<String, (f64, f64, u64, String)>;
 impl Store {
     pub fn load(dir: &Path) -> Store {
-        let rd = |n: &str| std::fs::read_to_string(dir.join(n)).unwrap_or_default();
         let mut s = Store { dir: dir.into(), seen: BTreeMap::new(), lists: vec![], dirs: vec![] };
-        for l in rd("gecmis.tsv").lines() {
-            let c: Vec<&str> = l.split('\t').collect();
-            if c.len() >= 5 {
-                s.seen.insert(c[0].into(), (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0), c[4].into()));
-            }
-        }
-        for l in rd("listeler.tsv").lines() {
-            if let Some((a, b)) = l.split_once('\t') {
-                s.lists.push((a.into(), b.into()));
-            }
-        }
-        s.dirs = rd("klasorler.txt").lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect();
+        s.seen = s.read_seen().unwrap_or_default();
+        s.lists = s.read_lists().unwrap_or_default();
+        s.dirs = s.read_dirs().unwrap_or_default();
         s
     }
-    fn wr(&self, n: &str, t: String) {
-        let _ = std::fs::create_dir_all(&self.dir);
-        let _ = std::fs::write(self.dir.join(n), t);
+    fn rd(&self, n: &str) -> io::Result<String> {
+        crate::guvenli::read_text(&self.dir.join(n))
     }
-    pub fn save_seen(&mut self) {
-        // En yeni 300 kayıt tutulur.
-        let mut v: Vec<_> = self.seen.iter().map(|(k, v)| (v.2, k.clone())).collect();
-        v.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, k) in v.into_iter().skip(300) {
-            self.seen.remove(&k);
+    fn read_seen(&self) -> io::Result<Seen> {
+        let mut m = BTreeMap::new();
+        for l in self.rd("gecmis.tsv")?.lines() {
+            let c: Vec<&str> = l.split('\t').collect();
+            if c.len() >= 5 {
+                m.insert(c[0].into(), (c[1].parse().unwrap_or(0.0), c[2].parse().unwrap_or(0.0), c[3].parse().unwrap_or(0), c[4].into()));
+            }
         }
-        let t = self.seen.iter().map(|(k, v)| format!("{k}\t{:.1}\t{:.1}\t{}\t{}\n", v.0, v.1, v.2, v.3.replace(['\t', '\n'], " "))).collect();
-        self.wr("gecmis.tsv", t);
+        Ok(m)
+    }
+    fn read_lists(&self) -> io::Result<Vec<(String, String)>> {
+        Ok(self.rd("listeler.tsv")?.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (a.into(), b.into())).collect())
+    }
+    fn read_dirs(&self) -> io::Result<Vec<PathBuf>> {
+        Ok(self.rd("klasorler.txt")?.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect())
+    }
+    fn wr(&self, n: &str, t: String) -> io::Result<()> {
+        let _ = std::fs::create_dir_all(&self.dir);
+        crate::util::write_atomic(&self.dir.join(n), t.as_bytes())
+    }
+    /// Doğru olan diskteki hâldir: değişiklik onun güncel sürümüne uygulanır, başka pencerenin yazdığı kaybolmaz.
+    /// Dosya okunamıyorsa kayıttan vazgeçilir: boş sayıp yazmak bütün geçmişi silerdi.
+    fn edit_seen(&mut self, f: impl FnOnce(&mut Seen)) -> io::Result<()> {
+        crate::guvenli::locked("gecmis", || {
+            let mut m = self.read_seen()?;
+            f(&mut m);
+            // En yeni 300 kayıt tutulur.
+            let mut v: Vec<_> = m.iter().map(|(k, v)| (v.2, k.clone())).collect();
+            v.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, k) in v.into_iter().skip(300) {
+                m.remove(&k);
+            }
+            self.wr("gecmis.tsv", m.iter().map(|(k, v)| format!("{k}\t{:.1}\t{:.1}\t{}\t{}\n", v.0, v.1, v.2, v.3.replace(['\t', '\n'], " "))).collect())?;
+            self.seen = m;
+            Ok(())
+        })
+    }
+    pub fn forget(&mut self, key: &str) -> io::Result<()> {
+        self.edit_seen(|m| {
+            m.remove(key);
+        })
+    }
+    pub fn clear_seen(&mut self) -> io::Result<()> {
+        self.edit_seen(|m| m.clear())
     }
     pub fn mark(&mut self, key: &str, title: &str, pos: f64, dur: f64) {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.seen.insert(key.replace(['\t', '\n'], " "), (pos, dur, now, title.into()));
-        self.save_seen();
+        let _ = self.edit_seen(|m| {
+            m.insert(key.replace(['\t', '\n'], " "), (pos, dur, now, title.into()));
+        });
+    }
+    /// Dosya taşınınca ya da adı değişince kaldığı yer de taşınır.
+    pub fn moved(&mut self, from: &str, to: &str) {
+        if self.seen.contains_key(from) {
+            let _ = self.edit_seen(|m| {
+                if let Some(v) = m.remove(from) {
+                    m.insert(to.into(), v);
+                }
+            });
+        }
     }
     /// Kaldığı yer; başta ya da sondaysa baştan başlanır.
     pub fn resume(&self, key: &str) -> Option<f64> {
@@ -168,7 +213,7 @@ impl Store {
     pub fn continuing(&self) -> Vec<Item> {
         let mut v: Vec<_> = self.seen.iter().filter(|(k, _)| self.resume(k).is_some() && (is_url(k) || Path::new(k).exists())).collect();
         v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
-        v.into_iter().take(20).map(|(k, s)| Item { title: s.3.clone(), ..if is_url(k) { Item::from_url(k) } else { Item::file(Path::new(k)) } }).collect()
+        v.into_iter().take(20).map(|(k, s)| Item { title: s.3.clone(), ..if is_url(k) { Item::from_url(k) } else { Item::known(Path::new(k)) } }).collect()
     }
     /// Son açılan yayınlar (süresi olmayan ağ adresleri).
     pub fn recent_streams(&self) -> Vec<Item> {
@@ -176,22 +221,83 @@ impl Store {
         v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
         v.into_iter().take(20).map(|(k, s)| Item { title: s.3.clone(), ..Item::from_url(k) }).collect()
     }
-    pub fn add_list(&mut self, name: &str, src: &str) {
-        self.lists.retain(|l| l.1 != src);
-        self.lists.insert(0, (name.replace(['\t', '\n'], " "), src.into()));
-        self.wr("listeler.tsv", self.lists.iter().map(|l| format!("{}\t{}\n", l.0, l.1)).collect());
+    fn edit_lists(&mut self, f: impl FnOnce(&mut Vec<(String, String)>)) -> io::Result<()> {
+        crate::guvenli::locked("listeler", || {
+            let mut v = self.read_lists()?;
+            f(&mut v);
+            self.wr("listeler.tsv", v.iter().map(|l| format!("{}\t{}\n", l.0, l.1)).collect())?;
+            self.lists = v;
+            Ok(())
+        })
     }
-    pub fn remove_list(&mut self, src: &str) {
-        self.lists.retain(|l| l.1 != src);
-        self.wr("listeler.tsv", self.lists.iter().map(|l| format!("{}\t{}\n", l.0, l.1)).collect());
+    pub fn add_list(&mut self, name: &str, src: &str) -> io::Result<()> {
+        self.edit_lists(|v| {
+            v.retain(|l| l.1 != src);
+            v.insert(0, (name.replace(['\t', '\n'], " "), src.into()));
+        })
     }
-    pub fn add_dir(&mut self, d: &Path) {
-        if !self.dirs.iter().any(|x| x == d) {
-            self.dirs.push(d.into());
+    pub fn remove_list(&mut self, src: &str) -> io::Result<()> {
+        self.edit_lists(|v| v.retain(|l| l.1 != src))
+    }
+    fn edit_dirs(&mut self, f: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
+        crate::guvenli::locked("klasorler", || {
+            let mut v = self.read_dirs()?;
+            f(&mut v);
+            self.wr("klasorler.txt", v.iter().map(|d| format!("{}\n", d.display())).collect())?;
+            self.dirs = v;
+            Ok(())
+        })
+    }
+    pub fn add_dir(&mut self, d: &Path) -> io::Result<()> {
+        self.edit_dirs(|v| {
+            if !v.iter().any(|x| x == d) {
+                v.push(d.into());
+            }
+        })
+    }
+    pub fn remove_dir(&mut self, d: &Path) -> io::Result<()> {
+        self.edit_dirs(|v| v.retain(|x| x != d))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn two_windows_share_history() {
+        let d = std::env::temp_dir().join(format!("better-gecmis-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (mut a, mut b) = (Store::load(&d), Store::load(&d));
+        a.mark("C:\\bir.mkv", "Bir", 50.0, 900.0);
+        b.mark("C:\\iki.mkv", "İki", 70.0, 900.0);
+        a.add_list("L1", "http://a").unwrap();
+        b.add_list("L2", "http://b").unwrap();
+        a.add_dir(Path::new("C:\\x")).unwrap();
+        b.add_dir(Path::new("C:\\y")).unwrap();
+        a.moved("C:\\bir.mkv", "C:\\yeni.mkv");
+        b.remove_list("http://a").unwrap();
+        a.remove_dir(Path::new("C:\\y")).unwrap();
+        let c = Store::load(&d);
+        assert_eq!(c.seen.keys().map(|s| s.as_str()).collect::<Vec<_>>(), ["C:\\iki.mkv", "C:\\yeni.mkv"]);
+        assert_eq!((c.lists.len(), c.lists[0].1.as_str(), c.dirs), (1, "http://b", vec![PathBuf::from("C:\\x")]));
+        // Bir pencerede temizlenen geçmiş ötekinin belleğinden geri gelmez.
+        // Okunamayan geçmiş ve listeler boş sayılıp ezilmez.
+        for f in ["gecmis.tsv", "listeler.tsv", "klasorler.txt"] {
+            crate::guvenli::unreadable(&d.join(f), || {
+                a.mark("C:\\dort.mkv", "Dört", 30.0, 900.0);
+                let _ = (a.add_list("L4", "http://d"), a.add_dir(Path::new("C:\\z")));
+            });
+            a.forget("C:\\dort.mkv").unwrap();
+            let _ = (a.remove_list("http://d"), a.remove_dir(Path::new("C:\\z")));
         }
-        self.save_dirs();
-    }
-    pub fn save_dirs(&self) {
-        self.wr("klasorler.txt", self.dirs.iter().map(|d| format!("{}\n", d.display())).collect());
+        let c = Store::load(&d);
+        assert_eq!((c.seen.len(), c.lists.len(), c.dirs.len()), (2, 1, 1));
+        a.clear_seen().unwrap();
+        b.mark("C:\\uc.mkv", "Üç", 30.0, 900.0);
+        assert_eq!(Store::load(&d).seen.len(), 1);
+        for f in ["gecmis.tsv", "listeler.tsv", "klasorler.txt"] {
+            std::fs::remove_file(d.join(f)).unwrap();
+        }
+        std::fs::remove_dir(d).unwrap();
     }
 }

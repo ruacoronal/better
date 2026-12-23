@@ -1,4 +1,5 @@
 //! Windows kabuğu: iletişim kutuları, pano, çöp kutusu, dosya ilişkilendirme.
+use crate::dil::tr;
 use crate::decode::Pix;
 use crate::util::{pcw, wide, wpath};
 use std::path::{Path, PathBuf};
@@ -23,14 +24,22 @@ fn item_path(i: &IShellItem) -> Option<PathBuf> {
 pub enum Pick {
     Media,
     Subs,
+    Image,
+    Lyrics,
     Folder,
 }
 pub fn open_dialog(hwnd: HWND, what: Pick) -> Option<PathBuf> {
+    // Sınama kipinde iletişim kutusu açılmaz; seçim ortam değişkeninden gelir.
+    if crate::util::hidden() {
+        return std::env::var_os("BETTER_SEC").map(PathBuf::from);
+    }
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let mk = |v: Vec<&str>| HSTRING::from(v.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
         let pat = match what {
             Pick::Subs => mk(crate::formats::SUBS.to_vec()),
+            Pick::Image => mk(vec!["jpg", "jpeg", "png", "webp", "bmp", "heic", "avif", "tif", "tiff", "gif"]),
+            Pick::Lyrics => mk(vec!["lrc", "txt"]),
             _ => mk(crate::formats::all_exts().collect()),
         };
         match what {
@@ -38,8 +47,13 @@ pub fn open_dialog(hwnd: HWND, what: Pick) -> Option<PathBuf> {
                 let _ = d.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
             }
             _ => {
-                let n = if matches!(what, Pick::Subs) { w!("Altyazılar") } else { w!("Fotoğraf, video, müzik ve listeler") };
-                let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: n, pszSpec: PCWSTR(pat.as_ptr()) }, COMDLG_FILTERSPEC { pszName: w!("Tüm dosyalar"), pszSpec: w!("*.*") }]);
+                let n = match what {
+                    Pick::Subs => if crate::dil::en() { w!("Subtitles") } else { w!("Altyazılar") },
+                    Pick::Image => if crate::dil::en() { w!("Pictures") } else { w!("Görseller") },
+                    Pick::Lyrics => if crate::dil::en() { w!("Lyrics") } else { w!("Şarkı sözleri") },
+                    _ => if crate::dil::en() { w!("Photos, videos, music and lists") } else { w!("Fotoğraf, video, müzik ve listeler") },
+                };
+                let _ = d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: n, pszSpec: PCWSTR(pat.as_ptr()) }, COMDLG_FILTERSPEC { pszName: if crate::dil::en() { w!("All files") } else { w!("Tüm dosyalar") }, pszSpec: w!("*.*") }]);
             }
         }
         d.Show(hwnd).ok()?;
@@ -47,6 +61,9 @@ pub fn open_dialog(hwnd: HWND, what: Pick) -> Option<PathBuf> {
     }
 }
 pub fn save_dialog(hwnd: HWND, suggested: &Path, label: &str, ext: &str) -> Option<PathBuf> {
+    if crate::util::hidden() {
+        return Some(std::env::var_os("BETTER_HEDEF").map_or(suggested.to_path_buf(), PathBuf::from));
+    }
     unsafe {
         let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let (l, p, e) = (HSTRING::from(label), HSTRING::from(format!("*.{ext}")), HSTRING::from(ext));
@@ -64,19 +81,16 @@ pub fn save_dialog(hwnd: HWND, suggested: &Path, label: &str, ext: &str) -> Opti
         item_path(&d.GetResult().ok()?)
     }
 }
-/// Çöp kutusuna taşır. Çöp kutusu olmayan sürücülerde Windows kalıcı silme uyarısı gösterir.
-pub fn recycle(hwnd: HWND, p: &Path) -> bool {
+/// Kitaplık ve program aramalarından açılan dosyanın klasörünü çıkarır.
+pub fn safe_folder() {
+    use windows::Win32::System::{LibraryLoader::SetDllDirectoryW, SystemInformation::GetSystemDirectoryW};
+    let mut b = [0u16; 512];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    if n > 0 && n < b.len() {
+        let _ = std::env::set_current_dir(String::from_utf16_lossy(&b[..n]));
+    }
     unsafe {
-        let run = || -> windows::core::Result<bool> {
-            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            op.SetOwnerWindow(hwnd)?;
-            op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_SILENT)?;
-            let i: IShellItem = SHCreateItemFromParsingName(pcw(&wpath(p)), None)?;
-            op.DeleteItem(&i, None)?;
-            op.PerformOperations()?;
-            Ok(!op.GetAnyOperationsAborted()?.as_bool())
-        };
-        run().unwrap_or(false) && !p.exists()
+        let _ = SetDllDirectoryW(w!(""));
     }
 }
 /// Ağ yayınlarından alınan kareler için varsayılan klasör.
@@ -163,6 +177,20 @@ pub fn paste_text(h: HWND) -> Option<String> {
         Some(r)
     }
 }
+/// Dosyaları Gezgin'e yapıştırılabilir biçimde panoya koyar.
+pub fn copy_files(h: HWND, v: &[PathBuf]) -> bool {
+    let mut d = vec![];
+    for n in [20u32, 0, 0, 0, 1] {
+        d.extend_from_slice(&n.to_le_bytes());
+    }
+    v.iter().for_each(|f| d.extend(bytes16(&wpath(f))));
+    d.extend([0, 0]);
+    let Some(c) = Clip::open(h) else { return false };
+    unsafe {
+        let _ = EmptyClipboard();
+        c.put(15, &d)
+    }
+}
 /// Dosyayı (Gezgin'e yapıştırılabilir) ve varsa görüntüyü birlikte panoya koyar.
 pub fn copy_media(h: HWND, file: Option<&Path>, img: Option<&Pix>) -> bool {
     // Büyük veriler pano açılmadan hazırlanır.
@@ -197,6 +225,40 @@ pub fn copy_media(h: HWND, file: Option<&Path>, img: Option<&Pix>) -> bool {
             ok |= c.put(8, &d);
         }
         ok
+    }
+}
+/// Windows karşıtlık teması açıksa pencere, yazı, vurgu ve vurgu üstü yazı renkleri (0xRRGGBB).
+pub fn contrast() -> Option<[u32; 4]> {
+    use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    #[cfg(feature = "arac")]
+    match std::env::var("BETTER_KARSITLIK").as_deref() {
+        Ok("koyu") => return Some([0x202020, 0xffffff, 0x8ee3f0, 0x263b50]),
+        Ok("acik") => return Some([0xffffff, 0x000000, 0x903909, 0xffffff]),
+        _ => {}
+    }
+    let mut h = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, h.cbSize, Some(&mut h as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).ok()?;
+        (h.dwFlags & HCF_HIGHCONTRASTON).0.ne(&0).then(|| {
+            [COLOR_WINDOW, COLOR_WINDOWTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT].map(|i| {
+                let c = GetSysColor(i);
+                (c & 0xff) << 16 | c & 0xff00 | c >> 16 & 0xff
+            })
+        })
+    }
+}
+/// Windows'un "animasyon etkileri" ayarı.
+pub fn motion() -> bool {
+    let mut on = windows::Win32::Foundation::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
+pub fn set_topmost(h: HWND, on: bool) {
+    unsafe {
+        let _ = SetWindowPos(h, if on { HWND_TOPMOST } else { HWND_NOTOPMOST }, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 pub fn system_dark() -> bool {
@@ -269,7 +331,7 @@ pub fn register(root: &str, exe: &Path) -> Result<(), String> {
     let exe = exe.to_string_lossy();
     let (icon, cmd) = (format!("{exe},0"), format!("\"{exe}\" \"%1\""));
     put(root, CAP, "ApplicationName", "Better")?;
-    put(root, CAP, "ApplicationDescription", "Hızlı fotoğraf ve video görüntüleyici")?;
+    put(root, CAP, "ApplicationDescription", tr("Hızlı fotoğraf ve video görüntüleyici", "Fast photo and video viewer"))?;
     put(root, CAP, "ApplicationIcon", &icon)?;
     // Dosya adıyla da tanınsın: "Başka uygulama seç" penceresi buraya da bakar.
     let app = "Classes\\Applications\\Better.exe";
@@ -278,11 +340,11 @@ pub fn register(root: &str, exe: &Path) -> Result<(), String> {
     put(root, &format!("{app}\\shell\\open\\command"), "", &cmd)?;
     let images = |pdf: bool| crate::formats::IMAGES.iter().filter(|(k, _)| (*k == crate::formats::Kind::Pdf) == pdf).flat_map(|(_, v)| v.iter().copied()).collect::<Vec<_>>();
     for (id, name, exts) in [
-        (IDS[0], "Görüntü", images(false)),
+        (IDS[0], tr("Görüntü", "Picture"), images(false)),
         (IDS[1], "Video", crate::formats::VIDEOS.to_vec()),
-        (IDS[2], "Ses", crate::formats::AUDIOS.to_vec()),
-        (IDS[3], "Oynatma listesi", crate::formats::PLAYLISTS.to_vec()),
-        (IDS[4], "PDF belgesi", images(true)),
+        (IDS[2], tr("Ses", "Sound"), crate::formats::AUDIOS.to_vec()),
+        (IDS[3], tr("Oynatma listesi", "Playlist"), crate::formats::PLAYLISTS.to_vec()),
+        (IDS[4], tr("PDF belgesi", "PDF document"), images(true)),
     ] {
         let id = format!("Better.{id}");
         put(root, &format!("Classes\\{id}"), "", name)?;
@@ -310,6 +372,20 @@ pub fn unregister(root: &str) {
     remove(root, "Better");
     unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
+/// Anahtarı yalnızca içinde hiçbir değer ve alt anahtar yoksa siler; başka programların kayıtlarına dokunmaz.
+unsafe fn drop_empty(k: &str) {
+    let k = wide(k);
+    let mut h = HKEY::default();
+    if RegOpenKeyExW(HKEY_CURRENT_USER, pcw(&k), 0, KEY_READ, &mut h).is_err() {
+        return;
+    }
+    let (mut subs, mut vals) = (1u32, 1u32);
+    let ok = RegQueryInfoKeyW(h, windows::core::PWSTR::null(), None, None, Some(&mut subs), None, None, Some(&mut vals), None, None, None, None).is_ok();
+    let _ = RegCloseKey(h);
+    if ok && subs == 0 && vals == 0 {
+        let _ = RegDeleteKeyW(HKEY_CURRENT_USER, pcw(&k));
+    }
+}
 /// Verilen adla yapılmış kaydı siler.
 fn remove(root: &str, name: &str) {
     unsafe {
@@ -326,6 +402,11 @@ fn remove(root: &str, name: &str) {
             del(&format!("Classes\\{name}.{id}"));
             for e in crate::formats::all_exts() {
                 val(&format!("Classes\\.{e}\\OpenWithProgids"), &format!("{name}.{id}"));
+            }
+        }
+        for e in crate::formats::all_exts() {
+            for k in [format!("{root}\\Classes\\.{e}\\OpenWithProgids"), format!("{root}\\Classes\\.{e}")] {
+                drop_empty(&k);
             }
         }
     }
@@ -375,10 +456,61 @@ mod tests {
         assert!(get("Classes\\.pdf\\OpenWithProgids", "Better.Belge").is_some());
         assert!(get("Classes\\.png\\OpenWithProgids", "Vitrin.Goruntu").is_none());
         assert_eq!(get(CAP, "Kayit").unwrap(), stamp(exe));
+        // Başka programın kaydı kalmalı, Better'ın açtığı boş anahtarlar kalmamalı.
+        put(root, "Classes\\.mkv\\OpenWithProgids", "Baska.Video", "").unwrap();
         remove(root, "Better");
+        let there = |k: &str| unsafe {
+            let mut h = HKEY::default();
+            let ok = RegOpenKeyExW(HKEY_CURRENT_USER, pcw(&wide(&format!("{root}\\{k}"))), 0, KEY_READ, &mut h).is_ok();
+            let _ = RegCloseKey(h);
+            ok
+        };
+        assert!(there("Classes\\.mkv\\OpenWithProgids") && !there("Classes\\.264") && !there("Classes\\.png"));
         assert!(get("Better\\Capabilities\\FileAssociations", ".mkv").is_none());
         unsafe {
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, pcw(&wide(root)));
         }
+    }
+}
+
+/// Pencerenin bulunduğu ekranın renk profili. sRGB ise ya da Windows renkleri kendisi yönetiyorsa `None`.
+pub fn monitor_profile(h: isize) -> Option<Vec<u8>> {
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::ColorSystem::GetICMProfileW;
+    #[cfg(feature = "arac")]
+    if let Some(p) = std::env::var_os("BETTER_RENK") {
+        return std::fs::read(p).ok();
+    }
+    unsafe {
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(MonitorFromWindow(HWND(h as *mut _), MONITOR_DEFAULTTONEAREST), &mut mi.monitorInfo).as_bool() {
+            return None;
+        }
+        // HDR ya da otomatik renk yönetimi açıksa çeviriyi Windows yapar; iki kez yapılmamalı.
+        let (mut np, mut nm) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_ok() {
+            let (mut p, mut m) = (vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize]);
+            if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, p.as_mut_ptr(), &mut nm, m.as_mut_ptr(), None).is_ok() {
+                for p in &p[..np as usize] {
+                    let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                    s.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, size: size_of_val(&s) as u32, adapterId: p.sourceInfo.adapterId, id: p.sourceInfo.id };
+                    let mut c = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+                    c.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, size: size_of_val(&c) as u32, adapterId: p.targetInfo.adapterId, id: p.targetInfo.id };
+                    let same = DisplayConfigGetDeviceInfo(&mut s.header) == 0 && s.viewGdiDeviceName == mi.szDevice;
+                    if same && DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+        let dc = CreateDCW(windows::core::PCWSTR(mi.szDevice.as_ptr()), None, None, None);
+        let mut b = vec![0u16; 1024];
+        let mut n = b.len() as u32;
+        let ok = GetICMProfileW(dc, &mut n, windows::core::PWSTR(b.as_mut_ptr())).as_bool();
+        let _ = DeleteDC(dc);
+        let path = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0)?]);
+        ok.then(|| std::fs::read(path).ok()).flatten().filter(|p| crate::decode::foreign(p))
     }
 }

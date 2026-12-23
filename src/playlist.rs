@@ -1,4 +1,5 @@
 //! M3U/M3U8, PLS ve XSPF oynatma listeleri; yerel dosya veya ağ adresi.
+use crate::dil::tr;
 use crate::items::{is_url, Item};
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ pub struct Playlist {
     pub items: Vec<Item>,
 }
 
-fn decode_text(b: &[u8]) -> String {
+pub fn decode_text(b: &[u8]) -> String {
     if b.starts_with(&[0xFF, 0xFE]) {
         return String::from_utf16_lossy(&b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>());
     }
@@ -241,7 +242,7 @@ pub fn parse(bytes: &[u8], source: &str) -> Result<Playlist, String> {
         }
     }
     if items.is_empty() {
-        return Err("Bu listede oynatılabilir öğe bulunamadı".into());
+        return Err(tr("Bu listede oynatılabilir öğe bulunamadı", "No playable items were found in this list").into());
     }
     if name.is_empty() {
         name = if is_url(source) { Item::from_url(source).title } else { Path::new(source).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default() };

@@ -1,16 +1,23 @@
 //! Oynatıcı durumu. mpv arka planda başlar; özellikler gözlenir, arayüz hiç beklemez.
+use crate::dil::tr;
+use crate::trf;
 use crate::items::Item;
 use crate::loader::{post, Msg, Tx, WM_MPV};
 use crate::mpv::*;
 use crate::util::Settings;
 use std::collections::HashMap;
+use std::time::Instant;
 
 pub enum Ev {
     Swap(i64),
     Loaded,
     Shown,
     Ended,
+    /// Sıraya konan parçaya kendiliğinden geçildi.
+    Next,
     Failed(String),
+    /// Kare dosyaya yazılamadı.
+    ShotFailed(String),
 }
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -39,6 +46,10 @@ pub struct Player {
     opts: String,
     pub loaded: bool,
     size: (u32, u32),
+    at: Option<Instant>,
+    queued: bool,
+    /// Yazılması istenen kareler: istek numarası → dosya.
+    shots: HashMap<u64, std::path::PathBuf>,
 }
 pub const FONTS: [&str; 6] = ["Segoe UI", "Arial", "Verdana", "Georgia", "Trebuchet MS", "Consolas"];
 pub const COLORS: [u32; 6] = [0xffffff, 0xffe45c, 0x7fe3ff, 0x9bf08a, 0xffb3c7, 0xc9c9ce];
@@ -68,13 +79,18 @@ impl Player {
             ("audio-client-name", "Better"), ("sub-auto", "fuzzy"), ("sub-file-paths", "sub:subs:subtitles:altyazi:altyazı:altyazılar"), ("slang", "tr,tur,en,eng"),
             ("osd-level", "0"), ("background", "color"), ("background-color", "#000000"), ("audio-display", "embedded-first"),
             ("image-display-duration", "inf"), ("cache", "auto"), ("demuxer-max-bytes", "256MiB"), ("hls-bitrate", "max"), ("video-sync", "audio"), ("network-timeout", "20"),
-            ("input-vo-keyboard", "no"), ("input-cursor", "no"), ("screenshot-format", "png"),
+            ("prefetch-playlist", "yes"), ("input-vo-keyboard", "no"), ("input-cursor", "no"), ("screenshot-format", "png"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
         o.extend(sub_opts(st));
         o.extend(render_opts(st));
+        o.extend(sound_opts(st, false));
+        o.push(("audio-device".into(), st.get("ses_aygit").unwrap_or("auto").into()));
+        if crate::util::hidden() {
+            o.push(("ao".into(), "null".into())); // sınamalar ses çıkarmaz
+        }
         for (k, m) in [("v_parlaklik", "brightness"), ("v_kontrast", "contrast"), ("v_doygunluk", "saturation"), ("v_gama", "gamma")] {
             o.push((m.into(), format!("{:.0}", st.num(k, 0.0))));
         }
@@ -91,7 +107,7 @@ impl Player {
             ("paused-for-cache", F_FLAG), ("cache-buffering-state", F_INT64), ("demuxer-cache-duration", F_DOUBLE), ("demuxer-cache-time", F_DOUBLE), ("cache-speed", F_INT64),
             ("media-title", F_STRING), ("metadata", F_NODE), ("chapter-list", F_NODE), ("chapter", F_INT64), ("sub-delay", F_DOUBLE), ("audio-delay", F_DOUBLE), ("hwdec-current", F_STRING),
             ("container-fps", F_DOUBLE), ("frame-drop-count", F_INT64), ("video-format", F_STRING), ("audio-codec-name", F_STRING), ("audio-params", F_NODE), ("video-params", F_NODE),
-            ("loop-file", F_STRING), ("file-format", F_STRING), ("seekable", F_FLAG), ("video-rotate", F_INT64),
+            ("loop-file", F_STRING), ("file-format", F_STRING), ("seekable", F_FLAG), ("video-rotate", F_INT64), ("audio-device-list", F_NODE),
         ] {
             m.observe(1, n, f);
         }
@@ -114,7 +130,8 @@ impl Player {
         if let Some(s) = start {
             o.push(format!("start={s:.2}"));
         }
-        let extra: Vec<String> = it.opts.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
+        let extra = file_opts(it);
+        self.queued = false;
         o.extend(extra.iter().cloned());
         self.opts = extra.join(",");
         self.variants.clear();
@@ -152,7 +169,39 @@ impl Player {
     pub fn is_hls(&self) -> bool {
         self.v.get("track-list").is_some_and(|l| l.list().iter().any(|t| t.get("hls-bitrate").int() > 0))
     }
+    /// Sıradaki parçayı mpv'nin listesine koyar; `None` sırayı boşaltır.
+    pub fn queue(&mut self, it: Option<&Item>, start: Option<f64>) {
+        self.cmd(&["playlist-clear"]);
+        self.queued = it.is_some();
+        if let Some(it) = it {
+            let mut o = file_opts(it);
+            o.extend(start.map(|s| format!("start={s:.2}")));
+            self.cmd(&["loadfile", &it.key(), "append", "-1", &o.join(",")]);
+        }
+    }
+    /// mpv'nin kendiliğinden geçtiği parçayı üstlenir.
+    pub fn adopt(&mut self, it: &Item) {
+        self.opts = file_opts(it).join(",");
+        self.variants.clear();
+        self.rate = 0;
+        self.key = it.key();
+        self.title = it.title.clone();
+        if self.ab != (None, None) {
+            self.ab = (None, None);
+            self.set("ab-loop-a", "no");
+            self.set("ab-loop-b", "no");
+        }
+    }
+    /// Kareler arasında ilerletilmiş konum: tayf ve sözler akıcı görünür.
+    pub fn now(&self) -> f64 {
+        let t = self.num("time-pos");
+        if self.flag("pause") || self.flag("paused-for-cache") || self.flag("eof-reached") {
+            return t;
+        }
+        t + self.at.map_or(0.0, |a| a.elapsed().as_secs_f64().min(0.5)) * self.num("speed")
+    }
     pub fn stop(&mut self) {
+        self.queued = false;
         self.pending = None;
         self.key.clear();
         self.loaded = false;
@@ -161,6 +210,26 @@ impl Player {
     pub fn cmd(&self, a: &[&str]) {
         if let Some(m) = &self.mpv {
             m.cmd_async(2, a);
+        }
+    }
+    /// Ekrandaki kareyi ayrılmış dosyaya yazdırır; yazılamazsa dosya kaldırılır.
+    pub fn shot(&mut self, p: &std::path::Path) -> Result<(), String> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 32);
+        let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let r = self.mpv.as_ref().map(|m| m.cmd_async(id, &["screenshot-to-file", &p.to_string_lossy(), "video"]));
+        if let Some(0..) = r {
+            self.shots.insert(id, p.into());
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(p);
+        Err(r.map_or(tr("oynatıcı hazır değil", "the player isn't ready").into(), err))
+    }
+    /// Kapanışta yanıtı gelmemiş kareler: ayrılan dosya boş kaldıysa kaldırılır.
+    pub fn tidy(&mut self) {
+        for (_, p) in self.shots.drain() {
+            if std::fs::metadata(&p).is_ok_and(|m| m.len() == 0) {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
     pub fn set(&self, k: &str, v: &str) {
@@ -190,6 +259,9 @@ impl Player {
                     if n == "eof-reached" && v.flag() && self.loaded {
                         out.push(Ev::Ended);
                     }
+                    if n == "time-pos" {
+                        self.at = Some(Instant::now());
+                    }
                     self.v.insert(n, v);
                 }
                 EV_FILE_LOADED => {
@@ -197,10 +269,20 @@ impl Player {
                     out.push(Ev::Loaded);
                 }
                 EV_PLAYBACK_RESTART => out.push(Ev::Shown),
+                EV_COMMAND_REPLY => {
+                    if let (Some(p), true) = (self.shots.remove(&e.userdata), e.error < 0) {
+                        let _ = std::fs::remove_file(p);
+                        out.push(Ev::ShotFailed(err(e.error)));
+                    }
+                }
                 EV_END_FILE => {
                     let ef = unsafe { &*(e.data as *const EventEndFile) };
                     if ef.reason == 4 {
                         out.push(Ev::Failed(err(ef.error)));
+                    } else if ef.reason == 0 && self.queued {
+                        self.queued = false;
+                        self.loaded = false;
+                        out.push(Ev::Next);
                     }
                 }
                 _ => {}
@@ -268,7 +350,7 @@ impl Player {
                         2 => s.push("Stereo".into()),
                         6 => s.push("5.1".into()),
                         8 => s.push("7.1".into()),
-                        n => s.push(format!("{n} kanal")),
+                        n => s.push(trf!("{n} kanal", "{n} channels")),
                     }
                 }
                 s.push(t.get("codec").str().to_uppercase());
@@ -293,21 +375,21 @@ pub fn fmt_rate(b: i64) -> String {
 }
 pub fn lang_name(c: &str) -> String {
     match c.split('-').next().unwrap_or(c) {
-        "tr" | "tur" => "Türkçe",
-        "en" | "eng" => "İngilizce",
-        "de" | "ger" | "deu" => "Almanca",
-        "fr" | "fre" | "fra" => "Fransızca",
-        "es" | "spa" => "İspanyolca",
-        "it" | "ita" => "İtalyanca",
-        "ru" | "rus" => "Rusça",
-        "ar" | "ara" => "Arapça",
-        "ja" | "jpn" => "Japonca",
-        "ko" | "kor" => "Korece",
-        "zh" | "chi" | "zho" => "Çince",
-        "pt" | "por" => "Portekizce",
-        "az" | "aze" => "Azerbaycanca",
-        "ku" | "kur" => "Kürtçe",
-        "und" => "Belirtilmemiş",
+        "tr" | "tur" => tr("Türkçe", "Turkish"),
+        "en" | "eng" => tr("İngilizce", "English"),
+        "de" | "ger" | "deu" => tr("Almanca", "German"),
+        "fr" | "fre" | "fra" => tr("Fransızca", "French"),
+        "es" | "spa" => tr("İspanyolca", "Spanish"),
+        "it" | "ita" => tr("İtalyanca", "Italian"),
+        "ru" | "rus" => tr("Rusça", "Russian"),
+        "ar" | "ara" => tr("Arapça", "Arabic"),
+        "ja" | "jpn" => tr("Japonca", "Japanese"),
+        "ko" | "kor" => tr("Korece", "Korean"),
+        "zh" | "chi" | "zho" => tr("Çince", "Chinese"),
+        "pt" | "por" => tr("Portekizce", "Portuguese"),
+        "az" | "aze" => tr("Azerbaycanca", "Azerbaijani"),
+        "ku" | "kur" => tr("Kürtçe", "Kurdish"),
+        "und" => tr("Belirtilmemiş", "Unspecified"),
         x => return x.to_uppercase(),
     }
     .into()
@@ -332,6 +414,17 @@ pub fn sub_opts(s: &Settings) -> Vec<(String, String)> {
     .map(|(a, b)| (a.to_string(), b))
     .collect()
 }
+/// Dosyaya özel mpv seçenekleri. Müzikte kapağı ve sözleri Better kendisi çizer.
+fn file_opts(it: &Item) -> Vec<String> {
+    let mut o: Vec<String> = it.opts.iter().map(|(k, v)| format!("{k}={}", q(v))).collect();
+    if it.kind == crate::formats::Kind::Audio {
+        o.extend(["audio-display=no", "sub-auto=no", "sid=no"].map(String::from));
+    }
+    o
+}
+pub fn sound_opts(s: &Settings, karaoke: bool) -> Vec<(String, String)> {
+    vec![("af".into(), crate::muzik::filters(s, karaoke)), ("replaygain".into(), ["no", "track", "album"][(s.num("rg", 0.0) as usize).min(2)].into())]
+}
 pub fn render_opts(s: &Settings) -> Vec<(String, String)> {
     let (sc, ds, cs, deband) = match s.num("isleme", 1.0) as i32 {
         0 => ("bilinear", "bilinear", "bilinear", "no"),
@@ -346,9 +439,26 @@ pub fn render_opts(s: &Settings) -> Vec<(String, String)> {
         ("deband", if on("bant") { "yes" } else { deband }.into()),
         ("deinterlace", if on("tarama") { "yes" } else { "no" }.into()),
         ("hwdec", if s.num("donanim", 1.0) > 0.0 { "auto-safe" } else { "no" }.into()),
-        ("af", if on("ses_esitle") { "lavfi=[dynaudnorm=f=250:g=15:p=0.9]" } else { "" }.into()),
     ]
     .into_iter()
     .map(|(a, b)| (a.to_string(), b))
     .collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Ne oynatıcı hazır değilken ne de yanıt gelmeden kapanışta boş kare kalır; yazılmış kare silinmez.
+    #[test]
+    fn no_empty_frames_are_left() {
+        let f = |n: &str| std::env::temp_dir().join(format!("better-kare-{}-{n}.png", std::process::id()));
+        let v = [f("a"), f("b"), f("c")];
+        v.iter().for_each(|p| std::fs::write(p, "").unwrap());
+        let mut p = Player::default();
+        assert!(p.shot(&v[0]).is_err() && !v[0].exists());
+        std::fs::write(&v[2], "kare").unwrap();
+        p.shots = HashMap::from([(1, v[1].clone()), (2, v[2].clone())]);
+        p.tidy();
+        assert!(!v[1].exists() && v[2].exists());
+        std::fs::remove_file(&v[2]).unwrap();
+    }
 }

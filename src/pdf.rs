@@ -1,4 +1,6 @@
 //! PDF sayfaları: Windows'un kendi çizicisiyle (Windows.Data.Pdf) istenen boyutta görüntüye çevrilir.
+use crate::dil::tr;
+use crate::trf;
 use crate::decode::{wic, wic_frame, Info, Out, Req, Res};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,7 +43,7 @@ fn doc(p: &Path) -> Res<PdfDocument> {
     }
     let bytes = crate::decode::read_file(p)?;
     if !bytes[..bytes.len().min(1024)].windows(5).any(|w| w == b"%PDF-") {
-        return Err(if crate::util::ext_of(p) == "ai" { "Bu Illustrator dosyası PDF uyumlu kaydedilmemiş." } else { "Bu dosya geçerli bir PDF değil." }.into());
+        return Err(if crate::util::ext_of(p) == "ai" { tr("Bu Illustrator dosyası PDF uyumlu kaydedilmemiş.", "This Illustrator file wasn't saved with PDF compatibility.") } else { tr("Bu dosya geçerli bir PDF değil.", "This file isn't a valid PDF.") }.into());
     }
     let pass = PASS.lock().unwrap().as_ref().and_then(|m| m.get(p).cloned());
     let load = || -> windows::core::Result<PdfDocument> {
@@ -59,7 +61,7 @@ fn doc(p: &Path) -> Res<PdfDocument> {
     };
     let doc = load().map_err(|e| match e.code().0 as u32 {
         0x8007_052B => if pass.is_some() { WRONG } else { NEED }.to_string(),
-        _ => "Bu PDF açılamadı, bozuk olabilir.".into(),
+        _ => tr("Bu PDF açılamadı, bozuk olabilir.", "This PDF couldn't be opened; it may be damaged.").into(),
     })?;
     g.retain(|o| o.path != p);
     if g.len() >= 3 {
@@ -71,10 +73,10 @@ fn doc(p: &Path) -> Res<PdfDocument> {
 pub fn decode(rq: &Req) -> Res<Out> {
     let f = wic();
     let d = doc(&rq.path)?;
-    let bad = |e: windows::core::Error| format!("Sayfa çizilemedi: {}", e.message());
+    let bad = |e: windows::core::Error| trf!("Sayfa çizilemedi: {}", "The page couldn't be drawn: {}", e.message());
     let n = d.PageCount().map_err(bad)?;
     if n == 0 {
-        return Err("Bu PDF'te sayfa yok.".into());
+        return Err(tr("Bu PDF'te sayfa yok.", "This PDF has no pages.").into());
     }
     let i = if rq.page == u32::MAX { 0 } else { rq.page.min(n - 1) };
     let p = d.GetPage(i).map_err(bad)?;
@@ -109,9 +111,9 @@ pub fn decode(rq: &Req) -> Res<Out> {
     pix.data.chunks_exact_mut(4).for_each(|c| c[3] = 255);
     pix.opaque = true;
     let mm = |v: f32| (v / 96.0 * 25.4).round();
-    let mut facts = vec![("Sayfa".into(), format!("{} / {n}", i + 1)), ("Sayfa ölçüsü".into(), format!("{} × {} mm", mm(sw), mm(sh)))];
+    let mut facts = vec![(tr("Sayfa", "Page").into(), format!("{} / {n}", i + 1)), (tr("Sayfa ölçüsü", "Page size").into(), format!("{} × {} mm", mm(sw), mm(sh)))];
     if d.IsPasswordProtected().unwrap_or(false) {
-        facts.push(("Koruma".into(), "Parolalı".into()));
+        facts.push((tr("Koruma", "Protection").into(), tr("Parolalı", "Password").into()));
     }
     let info = Info { nat: ((sw.round() as u32).max(1), (sh.round() as u32).max(1)), page: i, pages: n, facts, ..Default::default() };
     Ok(Out { pix: Arc::new(pix), hdr: None, info })
