@@ -1,5 +1,29 @@
 # Değişiklikler / Changes
 
+## Android 1.1.0
+
+**Türkçe**
+
+- **Şerit:** fotoğraf ya da video açıkken alttaki şeridi kaydırdıkça ekrandaki görüntü de değişir.
+- **Yıllar, Aylar, Tümü:** kapaklı yıl ve ay görünümleri; sağdaki çubuk sürüklerken yılları ve ayları gösterir, bir yıla dokunmak oraya götürür. Ana ekran süzülüp sıralanabilir.
+- **Animasyonlar:** fotoğraf kendi karesinden büyüyerek açılır ve karesine döner; sayfa, sekme ve ölçek geçişleri yenilendi.
+- **Sticker:** bir nesnenin üstüne basılı tutunca arka plandan ayrılır. Sticker, saydam PNG, kopyalama, paylaşma ve WhatsApp paketi.
+- **Fotoğraftaki yazı:** seçme, kopyalama, paylaşma ve aramada bulma.
+- **Koleksiyonlar:** etkinlikler, yerler, içerik, selfie, hareketli fotoğraf, ağır çekim, belge, fiş, QR, son eklenen, son bakılan ve düzenlenenler.
+- Açıklama ve tarih düzeltme, hareketli fotoğraf oynatma, otomatik düzeltme, düzenlemeyi başka fotoğraflara uygulama, yazdırma.
+- Tanıma telefonda yapılır; uygulamanın internet izni yine yoktur. APK artık yalnızca 64 bit ARM telefonlar içindir.
+
+**English**
+
+- **Filmstrip:** dragging the strip under an open photo or video changes the picture as you go.
+- **Years, Months, All:** cover views for years and months; the rail on the right shows years and months while you drag, and tapping a year jumps to it. The main grid can be filtered and sorted.
+- **Animations:** photos grow out of their tile and return to it; page, tab and scale transitions are new.
+- **Stickers:** press and hold an object to lift it from the background. Make a sticker or transparent PNG, copy, share, or add a WhatsApp pack.
+- **Text in photos:** select, copy, share and find it in search.
+- **Collections:** events, places, content, selfies, motion photos, slo-mo, documents, receipts, QR codes, recently added, recently viewed and edited.
+- Captions and date adjustment, motion photo playback, auto enhance, pasting edits to other photos, printing.
+- Recognition runs on the phone; the app still has no internet permission. The APK is now for 64-bit ARM phones only.
+
 ## 1.6.0
 
 **Türkçe**

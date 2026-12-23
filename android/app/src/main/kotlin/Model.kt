@@ -18,6 +18,7 @@ import android.util.Size
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -36,6 +37,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -55,6 +58,13 @@ sealed interface Src {
     data object Trash : Src
     data object Big : Src
     data class Found(val text: String) : Src
+    data class Thing(val key: String) : Src
+    data class At(val place: String) : Src
+    /** Sabit bir küme: etkinlik gibi. */
+    data class Set(val name: String, val ids: List<Long>) : Src
+    data object Added : Src
+    data object Edited : Src
+    data object Viewed : Src
 }
 
 sealed interface Page {
@@ -66,9 +76,13 @@ sealed interface Page {
     data class Slides(val ids: List<Long>, val at: Int) : Page
     data class Collage(val ids: List<Long>) : Page
     data object Similar : Page
+    data object Stickers : Page
     data object Settings : Page
     data object Licenses : Page
 }
+
+/** Ana ızgaranın süzgeci ve sırası. */
+enum class Sift { ALL, FAV, PHOTO, VIDEO, EDITED, UNSORTED }
 
 enum class Access { NONE, PART, FULL }
 
@@ -77,6 +91,7 @@ class FolderInfo(val bucket: Long, val name: String, val dir: String, val cover:
 class Model(private val app: Application) : AndroidViewModel(app) {
     private val db = (app as App).db.shelf()
     val prefs = (app as App).prefs
+    private val seen = (app as App).seen.glass()
     private val res = app.contentResolver
 
     var access by mutableStateOf(Access.NONE)
@@ -97,9 +112,40 @@ class Model(private val app: Application) : AndroidViewModel(app) {
     var outside by mutableStateOf(prefs.getStringSet("disarida", emptySet())!!.toSet())
         private set
 
+    var sift by mutableStateOf(Sift.ALL)
+    var noShots by mutableStateOf(prefs.getBoolean("ekransiz", false)); private set
+    var byAdded by mutableStateOf(prefs.getBoolean("eklenme", false)); private set
+    /** Izgarada fotoğraflar kareye kırpılmadan, kendi oranlarında gösterilir. */
+    var whole by mutableStateOf(prefs.getBoolean("oran", false)); private set
+    fun setGrid(shots: Boolean = noShots, added: Boolean = byAdded, ratio: Boolean = whole) {
+        noShots = shots; byAdded = added; whole = ratio
+        prefs.edit().putBoolean("ekransiz", shots).putBoolean("eklenme", added).putBoolean("oran", ratio).apply()
+    }
+    /** Ana ekranın ölçeği: 0 yıllar, 1 aylar, 2 tümü. */
+    var scale by mutableIntStateOf(2)
+
     val byId by derivedStateOf { all.associateBy { it.id } }
     val shown by derivedStateOf { val x = extras; all.filter { x[it.id]?.hidden != true } }
     val timeline by derivedStateOf { val o = outside; if (o.isEmpty()) shown else shown.filter { it.volume + ":" + it.dir !in o } }
+    /** Ana ızgarada görünenler: süzgeç ve sıra uygulanmış. */
+    val main by derivedStateOf {
+        val x = extras
+        val v = if (sift == Sift.ALL && !noShots) timeline else timeline.filter { s ->
+            (!noShots || !s.screenshot) && when (sift) {
+                Sift.ALL -> true; Sift.FAV -> s.fav; Sift.PHOTO -> !s.video; Sift.VIDEO -> s.video; Sift.EDITED -> s.edited
+                Sift.UNSORTED -> x[s.id]?.albums.isNullOrEmpty()
+            }
+        }
+        if (byAdded) v.sortedWith(compareByDescending<Shot> { it.stamp }.thenByDescending { it.id }) else v
+    }
+    val things by derivedStateOf { val x = extras; group { x[it.id]?.things ?: emptySet() }.filter { it.first !in DULL } }
+    val places by derivedStateOf { val x = extras; group { s -> x[s.id]?.place?.takeIf { it.isNotEmpty() }?.let(::setOf) ?: emptySet() } }
+    val events by derivedStateOf { val x = extras; happenings(shown, { x[it.id]?.place ?: "" }) }
+    private fun group(f: (Shot) -> Set<String>): List<Triple<String, Int, Shot>> {
+        val m = HashMap<String, MutableList<Shot>>()
+        for (s in shown) for (k in f(s)) m.getOrPut(k) { ArrayList() } += s
+        return m.map { (k, v) -> Triple(k, v.size, cover(v.take(60))) }.sortedByDescending { it.second }
+    }
     val tags by derivedStateOf { val x = extras; shown.flatMap { x[it.id]?.tags ?: emptySet() }.groupingBy { it }.eachCount().toList().sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenBy { fold(it.first) }) }
     val folders by derivedStateOf {
         val m = LinkedHashMap<Long, MutableList<Shot>>()
@@ -143,7 +189,7 @@ class Model(private val app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch {
-            combine(db.marks(), db.tags(), db.inside(), db.cams()) { m, t, i, c ->
+            combine(combine(db.marks(), db.tags(), db.inside(), db.cams()) { m, t, i, c ->
                 val tag = t.groupBy({ it.id }, { it.tag })
                 val al = i.groupBy({ it.id }, { it.aid })
                 val cam = c.associate { it.id to it.camera }
@@ -151,7 +197,16 @@ class Model(private val app: Application) : AndroidViewModel(app) {
                 for (k in m) out[k.id] = Extra(k.rating, k.hidden, tag[k.id]?.toSet() ?: emptySet(), al[k.id]?.toSet() ?: emptySet(), cam[k.id] ?: "")
                 for ((id, v) in cam) if (v.isNotEmpty() && id !in out) out[id] = Extra(camera = v)
                 out
-            }.conflate().collect { extras = it; rev++ }
+            }, db.owns(), seen.all()) { base, own, see ->
+                val out = HashMap(base)
+                for (o in own) if (o.caption.isNotEmpty()) out[o.id] = (out[o.id] ?: NONE).copy(caption = o.caption, look = lookText(o.caption))
+                for (s in see) if (s.things.isNotEmpty() || s.words.isNotEmpty() || s.place.isNotEmpty() || s.flags != 0) {
+                    val e = out[s.id] ?: NONE
+                    val th = if (s.things.isEmpty()) emptySet() else s.things.split('|').toSet()
+                    out[s.id] = e.copy(things = th, place = s.place, flags = s.flags, words = s.words, look = e.look + s.look)
+                }
+                out
+            }.flowOn(Dispatchers.Default).conflate().collect { extras = it; rev++ }
         }
         viewModelScope.launch { db.albums().collect { albums = it } }
         File(app.cacheDir, "paylas").let { d -> viewModelScope.launch(Dispatchers.IO) { d.deleteRecursively() } }
@@ -179,10 +234,13 @@ class Model(private val app: Application) : AndroidViewModel(app) {
         if (got == null) { ready = true; return }
         val dates = withContext(Dispatchers.IO) { db.camStamps().associateBy { it.id } }
         // Android, saat dilimi yazılmamış fotoğraflarda çekim anını boş bırakır; dosyanın içindeki, o da yoksa adındaki tarih kullanılır.
-        val (live, bin) = withContext(Dispatchers.Default) {
+        val own = withContext(Dispatchers.IO) { db.dated().associate { it.id to it.taken } }
+        val (live0, bin) = withContext(Dispatchers.Default) {
             fun fix(v: List<Shot>) = v.map { s -> if (s.dated) s else (dates[s.id]?.takeIf { it.stamp == s.stamp && it.taken > 0 }?.taken ?: dateInName(s.name))?.let { s.copy(taken = it) } ?: s }
             fix(got.first).sortedWith(compareByDescending<Shot> { it.taken }.thenByDescending { it.id }) to fix(got.second).sortedBy { it.expires }
         }
+        // Elle düzeltilen tarih en son uygulanır; dosyayı tanımak için özgün tarih kullanılmaya devam eder.
+        val live = live0
         // Çöpe giden dosyanın adı değişir ama kimliği kalır; bilgileri bekletilmesin diye iki liste birlikte sayılır.
         withContext(Dispatchers.IO) {
             writing.withLock {
@@ -199,24 +257,34 @@ class Model(private val app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        all = live
+        val fixed = if (own.isEmpty()) own else withContext(Dispatchers.IO) { db.dated().associate { it.id to it.taken } } // kimlikler az önce değişmiş olabilir
+        all = if (fixed.isEmpty()) live else withContext(Dispatchers.Default) {
+            live.map { s -> fixed[s.id]?.let { s.copy(taken = it, filed = s.taken) } ?: s }.sortedWith(compareByDescending<Shot> { it.taken }.thenByDescending { it.id })
+        }
         trash = bin
         ready = true
         rev++
         if (sel.isNotEmpty()) { val ids = live.mapTo(HashSet()) { it.id }; bin.mapTo(ids) { it.id }; sel = sel.filterTo(HashSet()) { it in ids } }
         cameras()
+        look()
     }
 
     fun list(src: Src): List<Shot> = when (src) {
-        Src.All -> timeline
+        Src.All -> main
         is Src.Folder -> shown.filter { it.bucket == src.bucket }
         is Src.Mine -> shown.filter { extras[it.id]?.albums?.contains(src.aid) == true }
         is Src.Tagged -> shown.filter { extras[it.id]?.tags?.contains(src.tag) == true }
-        is Src.Of -> shown.filter { it.isKind(src.kind) }
+        is Src.Of -> shown.filter { it.isKind(src.kind, extras[it.id] ?: NONE) }
         Src.Fav -> shown.filter { it.fav }
         Src.Hidden -> if (unlocked) all.filter { extras[it.id]?.hidden == true } else emptyList()
         Src.Trash -> trash
         Src.Big -> shown.sortedByDescending { it.size }.take(200)
+        is Src.Thing -> shown.filter { extras[it.id]?.things?.contains(src.key) == true }
+        is Src.At -> shown.filter { extras[it.id]?.place == src.place }
+        is Src.Set -> { val x = extras; src.ids.mapNotNull { byId[it] }.filter { x[it.id]?.hidden != true } }
+        Src.Added -> shown.sortedByDescending { it.stamp }.take(300)
+        Src.Edited -> shown.filter { it.edited }
+        Src.Viewed -> { val x = extras; viewed.mapNotNull { byId[it] }.filter { x[it.id]?.hidden != true } }
         is Src.Found -> parse(src.text).let { q -> if (q.empty) emptyList() else shown.filter { s -> hits(q, s, extras[s.id] ?: NONE, names) } }
     }
 
@@ -233,9 +301,38 @@ class Model(private val app: Application) : AndroidViewModel(app) {
         Src.Trash -> tr("Çöp kutusu", "Bin")
         Src.Big -> tr("En çok yer kaplayanlar", "Largest files")
         is Src.Found -> src.text
+        is Src.Thing -> thingName(src.key, turkish)
+        is Src.At -> placeName(src.place, turkish)
+        is Src.Set -> src.name
+        Src.Added -> tr("Son eklenenler", "Recently added")
+        Src.Edited -> tr("Düzenlenenler", "Edited")
+        Src.Viewed -> tr("Son bakılanlar", "Recently viewed")
     }
 
+    // ---- Son bakılanlar ----
+
+    var viewed by mutableStateOf(prefs.getString("bakilan", "")!!.split(',').mapNotNull { it.toLongOrNull() })
+        private set
+    /** Gizli öğeler listeye hiç yazılmaz. */
+    fun saw(id: Long) {
+        if (id !in byId || extras[id]?.hidden == true || viewed.firstOrNull() == id) return
+        viewed = (listOf(id) + (viewed - id)).take(100)
+        prefs.edit().putString("bakilan", viewed.joinToString(",")).apply()
+    }
+    fun forgetViewed() { viewed = emptyList(); prefs.edit().remove("bakilan").apply() }
+
+    /** Ekrandaki ızgaralar; en üstteki sondadır. */
+    val boards = ArrayList<Board>()
+    /** Görüntüleyicide açık olan öğe: ızgaradaki karesi boş görünür, fotoğraf oradan uçar ve oraya döner. */
+    var flying by mutableLongStateOf(0L)
+    /** Izgaranın gideceği ay. */
+    /** Son kaydedilen düzenlemenin renk ayarları; başka fotoğraflara uygulanabilir. */
+    var copied by mutableStateOf<Recipe?>(null)
+    var jump by mutableStateOf<java.time.LocalDate?>(null)
+
     fun go(p: Page) { stack += p }
+    /** Yalnız bu sayfa hâlâ en üstteyse kapatır: kapanırken çizilmeye devam eden bir sayfa altındakini de kapatmasın. */
+    fun drop(p: Page) { if (stack.lastOrNull() === p) { unpick(); stack.removeAt(stack.lastIndex) } }
     fun back(): Boolean = when {
         picking -> { unpick(); true }
         stack.isNotEmpty() -> { stack.removeAt(stack.lastIndex); true }
@@ -388,9 +485,17 @@ class Model(private val app: Application) : AndroidViewModel(app) {
     // ---- Albüm, etiket, puan ----
 
     private fun edit(v: List<Shot>, f: suspend (List<Long>) -> Unit) = act {
-        withContext(Dispatchers.IO) { writing.withLock { v.map { Mark(it.id, it.path, it.size, it.taken) }.chunked(500).forEach { db.ensure(it) }; f(v.map { it.id }) } }
+        withContext(Dispatchers.IO) { writing.withLock { v.map { Mark(it.id, it.path, it.size, it.origin) }.chunked(500).forEach { db.ensure(it) }; f(v.map { it.id }) } }
     }
     fun rate(v: List<Shot>, r: Int) = edit(v) { it.inParts { p -> db.rate(p, r) } }
+    fun caption(v: List<Shot>, t: String) = edit(v) { ids -> ids.chunked(500).forEach { p -> db.ensureOwn(p.map { Own(it) }); db.caption(p, t.trim().take(500)) } }
+    /** İlk öğe `to` anına gelir, ötekiler aynı kadar kayar; aralarındaki sıra bozulmaz. `to` sıfırsa özgün tarihlere dönülür. */
+    fun redate(v: List<Shot>, to: Long) {
+        if (v.isEmpty()) return
+        val d = to - v[0].taken
+        edit(v) { ids -> db.ensureOwn(ids.map { Own(it) }); for (s in v) db.date(s.id, if (to == 0L) 0 else s.taken + d) }.invokeOnCompletion { poke.trySend(Unit) }
+        note = if (to == 0L) tr("Özgün tarihe dönüldü.", "Original date restored.") else trn(v.size, "%d öğenin tarihi düzeltildi. Dosya değişmedi.", "Date adjusted for %d item. The file did not change.", "Date adjusted for %d items. The files did not change.")
+    }
     fun hide(v: List<Shot>, h: Boolean) {
         edit(v) { it.inParts { p -> db.hide(p, h) } }
         unpick()
@@ -443,6 +548,52 @@ class Model(private val app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    // ---- İçerik tanıma ----
+
+    private var lookJob: Job? = null
+    /** Tanınmayı bekleyen öğe sayısı. */
+    var unseen by mutableIntStateOf(0)
+        private set
+    fun setLook(on: Boolean) {
+        prefs.edit().putBoolean("tani", on).apply()
+        if (on) look() else { lookJob?.cancel(); lookJob = null; unseen = 0; viewModelScope.launch(Dispatchers.IO) { seen.clear() } }
+    }
+    /** Nesne, yazı ve yer bilgisi bir kez, uygulama açıkken ve sırayla çıkarılır; pil tasarrufunda durur. */
+    private fun look() {
+        if (lookJob?.isActive == true || !prefs.getBoolean("tani", true)) return
+        lookJob = viewModelScope.launch(Dispatchers.Default) {
+            val power = app.getSystemService(android.os.PowerManager::class.java)
+            val eye = Eye(app)
+            try {
+                // Tur sürerken çekilenler sonraki turda tanınır; iş kalmayınca biter.
+                while (true) {
+                    val have = seen.stamps().associate { it.id to it.stamp }
+                    val v = all
+                    val live = v.mapTo(HashSet()) { it.id }
+                    // Silinen dosyadan okunan yazı saklanmaz; dosya geri gelirse yeniden tanınır.
+                    have.keys.filter { it !in live }.inParts { seen.drop(it) }
+                    val todo = v.filter { have[it.id] != it.stamp }
+                    unseen = todo.size
+                    if (todo.isEmpty()) break
+                    for (p in todo.chunked(24)) {
+                        val out = p.map { s ->
+                            while (power.isPowerSaveMode || nowPlaying.value || !front) delay(1500)
+                            ensureActive()
+                            eye.see(s).also { delay(15) }
+                        }
+                        // Tanıyıcı arızalıysa öğeler "bakıldı" sayılmaz; sonraki açılışta yeniden denenir.
+                        seen.put(out.filter { it.id !in eye.failed })
+                        if (eye.failed.size >= 5) return@launch
+                        unseen -= p.size
+                    }
+                    if (eye.failed.isNotEmpty()) break
+                }
+            } finally { eye.close(); unseen = 0 }
+        }.also { j -> j.invokeOnCompletion { x -> if (x == null && lookJob === j) lookJob = null } }
+    }
+    /** Uygulama önde mi? Arkadayken tanıma beklemede kalır. */
+    @Volatile var front = true
 
     // ---- Benzer fotoğraflar ----
 

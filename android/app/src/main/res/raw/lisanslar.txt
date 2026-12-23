@@ -145,7 +145,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-AndroidX, Jetpack Compose, Media3, Room, ExifInterface (The Android Open Source Project), Coil (Coil Contributors), ZXing (ZXing authors), Kotlin ve/and kotlinx.coroutines (JetBrains s.r.o.), Okio (Square, Inc.)
+Google ML Kit (text recognition, image labeling), © Google LLC
+Açık kaynak değildir; ML Kit Kullanım Şartları geçerlidir. / Not open source; the ML Kit Terms of Service apply:
+https://developers.google.com/ml-kit/terms
+
+
+AndroidX, Jetpack Compose, Media3, Room, ExifInterface (The Android Open Source Project), Coil (Coil Contributors), ZXing (ZXing authors), Kotlin ve/and kotlinx.coroutines (JetBrains s.r.o.), Okio (Square, Inc.), LiteRT (The TensorFlow Authors, Google LLC), MediaPipe “magic touch” modeli/model (Google LLC)
 Apache License 2.0
 
 

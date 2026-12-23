@@ -25,7 +25,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-enum class Pen { PEN, HIGH, ARROW, BOX, OVAL, TEXT, PIXEL, COVER }
+enum class Pen { PEN, HIGH, ARROW, BOX, OVAL, TEXT, PIXEL, COVER, STICKER }
 
 /**
  * Bir işaret. Noktalar, çizildiği andaki çerçevenin (`geo`) 0..1 oranlarıdır; fotoğraf sonradan döndürülse de
@@ -110,7 +110,23 @@ fun bounds(i: Ink, w: Float, h: Float): RectF {
         val m = l.maxOf { p.measureText(it) }
         return RectF((x - m / 2) / fw, y / fh, (x + m / 2) / fw, (y + p.fontSpacing * l.size) / fh)
     }
+    if (i.pen == Pen.STICKER) return stamp(i, fw, fh).let { RectF(it.left / fw, it.top / fh, it.right / fw, it.bottom / fh) }
     return RectF(i.pts.minOf { it.first }, i.pts.minOf { it.second }, i.pts.maxOf { it.first }, i.pts.maxOf { it.second })
+}
+
+/** Son kullanılan sticker görüntüleri. Dosya silinse de açık düzenlemede kalır. */
+private val stamps = android.util.LruCache<String, Bitmap>(8)
+private fun stampOf(path: String): Bitmap? = stamps[path] ?: android.graphics.BitmapFactory.decodeFile(path)?.also { stamps.put(path, it) }
+/** Sticker'ın çerçevedeki yeri, piksel. */
+private fun stamp(i: Ink, fw: Float, fh: Float): RectF {
+    val b = stampOf(i.text)
+    val s = i.width * min(fw, fh) * 28
+    val ar = if (b == null) 1f else b.width / b.height.toFloat()
+    val w = if (ar > 1) s else s * ar
+    val h = if (ar > 1) s / ar else s
+    val x = i.pts[0].first * fw
+    val y = i.pts[0].second * fh
+    return RectF(x - w / 2, y - h / 2, x + w / 2, y + h / 2)
 }
 
 private var face: Typeface? = null
@@ -158,6 +174,7 @@ private fun draw(c: Canvas, i: Ink, w: Float, h: Float) {
                 c.drawText(l, v[0].first, y, t)
             }
         }
+        Pen.STICKER -> stampOf(i.text)?.let { c.drawBitmap(it, null, stamp(i, fw, fh), Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)) }
         Pen.PIXEL -> {}
     }
 }
@@ -211,6 +228,24 @@ fun roomFor(c: Context, w: Int, h: Int): Int {
 }
 
 fun Model.saveEdit(s: EditSrc, q: Recipe) = run(tr("Kaydediliyor", "Saving")) { tell ->
+    if (!q.tone.none) copied = Recipe(look = q.look, filter = q.filter, amount = q.amount)
+    val (cut, side) = keepEdit(s, q, tell)
+    note = if (cut) tr("Kopya kaydedildi. Bellek yetmediği için boyutu küçültüldü: ", "Copy saved. It was resized because of limited memory: ") + side + " px" else tr("Yeni kopya kaydedildi, özgün fotoğraf değişmedi.", "Saved as a new copy; the original did not change.")
+}
+
+/** Kopyalanan renk ayarlarını birçok fotoğrafa uygular; her biri yeni kopyadır. */
+fun Model.pasteEdit(v: List<Shot>, q: Recipe) = run(tr("Düzenleme uygulanıyor", "Applying edits")) { tell ->
+    var bad = 0
+    for ((i, s) in v.withIndex()) {
+        try { keepEdit(EditSrc(s.uri, s.name, s.dir, s.mime, s.taken), q) {} } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) { bad++ }
+        tell((i + 1f) / v.size)
+    }
+    val n = v.size - bad
+    note = trn(n, "%d kopya kaydedildi", "%d copy saved", "%d copies saved") + if (bad > 0) ". " + trn(bad, "%d fotoğraf açılamadı.", "%d photo could not be opened.", "%d photos could not be opened.") else ""
+}
+
+/** Düzenlenmiş kopyayı kaydeder. Bellek yetmeyip küçültüldüyse ilk değer true, ikincisi yeni kenardır. */
+private suspend fun Model.keepEdit(s: EditSrc, q: Recipe, tell: (Float) -> Unit): Pair<Boolean, Int> {
     val c = getApplication<App>()
     inkFont(c)
     val size = android.graphics.ImageDecoder.createSource(c.contentResolver, s.uri).let { x ->
@@ -233,5 +268,5 @@ fun Model.saveEdit(s: EditSrc, q: Recipe) = run(tr("Kaydediliyor", "Saving")) { 
         if (exif(c, u)?.getAttribute(androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL) == null) stampDate(c, u, s.taken)
     }
     out.recycle()
-    note = if (full > side) tr("Kopya kaydedildi. Bellek yetmediği için boyutu küçültüldü: ", "Copy saved. It was resized because of limited memory: ") + side + " px" else tr("Yeni kopya kaydedildi, özgün fotoğraf değişmedi.", "New copy saved; the original is unchanged.")
+    return (full > side) to side
 }

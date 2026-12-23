@@ -85,6 +85,21 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -115,10 +130,11 @@ fun say(s: Shot): String = listOfNotNull(
 ).joinToString(", ")
 
 @Composable
-fun Tile(s: Shot, modifier: Modifier = Modifier, picking: Boolean = false, chosen: Boolean = false, small: Boolean = false, badge: String? = null) {
-    val pad by animateDpAsState(if (chosen) 9.dp else 0.dp, label = "sec")
+fun Tile(s: Shot, modifier: Modifier = Modifier, picking: Boolean = false, chosen: Boolean = false, small: Boolean = false, badge: String? = null, whole: Boolean = false) {
+    val sway by animateDpAsState(if (chosen) 9.dp else 0.dp, label = "sec", animationSpec = androidx.compose.animation.core.spring(.6f, 600f))
+    val pad = sway.coerceAtLeast(0.dp) // yay sıfırı aşıp eksiye iner; eksi boşluk uygulamayı kapatır
     Box(modifier.aspectRatio(1f).background(if (chosen) Skin.now.accent.copy(alpha = 0.22f) else Skin.now.fill)) {
-        AsyncImage(s.thumb, null, Modifier.fillMaxSize().padding(pad).clip(RoundedCornerShape(pad)), contentScale = ContentScale.Crop)
+        AsyncImage(s.thumb, null, Modifier.fillMaxSize().padding(pad).clip(RoundedCornerShape(pad)), contentScale = if (whole) ContentScale.Fit else ContentScale.Crop)
         if (!small) {
             if (s.video || s.fav || s.gif || badge != null) Row(
                 Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99000000)))).padding(horizontal = 6.dp, vertical = 4.dp),
@@ -146,7 +162,8 @@ fun Grid(m: Model, src: Src, shots: List<Shot>, pad: PaddingValues, state: LazyG
     val dens = LocalDensity.current
     val hap = LocalHapticFeedback.current
     var step by remember { mutableIntStateOf(m.prefs.getInt("sutun", 1).coerceIn(STEPS.indices)) }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInWindow() }) {
         // Geniş ekranda (tablet, yatay) kareler büyümez, sayıları artar.
         val cols = (STEPS[step] * maxOf(1f, maxWidth.value / 420f)).roundToInt()
         val group = if (step >= 4) Group.YEAR else if (step == 3) Group.MONTH else Group.DAY
@@ -155,6 +172,25 @@ fun Grid(m: Model, src: Src, shots: List<Shot>, pad: PaddingValues, state: LazyG
         val now by rememberUpdatedState(flat)
         val list by rememberUpdatedState(shots)
         var pull by remember { mutableFloatStateOf(0f) }
+
+        DisposableEffect(state) {
+            val b = Board(
+                { id ->
+                    val l = state.layoutInfo
+                    l.visibleItemsInfo.firstOrNull { it.key == id }?.let { i -> Rect(Offset(origin.x + i.offset.x, origin.y + i.offset.y - l.viewportStartOffset), Size(i.size.width.toFloat(), i.size.height.toFloat())) }
+                },
+                { id -> val i = now.indexOfFirst { it is Cell.Item && it.shot.id == id }; if (i >= 0) state.scrollToItem(i + lead, -state.layoutInfo.viewportSize.height / 3) },
+            )
+            m.boards += b
+            onDispose { m.boards -= b }
+        }
+        // Aylar görünümünden seçilen aya gidilir.
+        val jump = m.jump
+        if (src == Src.All && jump != null) LaunchedEffect(jump, flat) {
+            val i = marks(flat).firstOrNull { it.date <= jump }?.row ?: 0
+            state.scrollToItem(if (i == 0) 0 else i + lead)
+            m.jump = null
+        }
 
         fun at(p: Offset): Cell? {
             val y = p.y + state.layoutInfo.viewportStartOffset
@@ -174,7 +210,8 @@ fun Grid(m: Model, src: Src, shots: List<Shot>, pad: PaddingValues, state: LazyG
                                 z *= e.calculateZoom()
                                 e.changes.forEach { it.consume() }
                                 val n = if (z > 1.35f) step - 1 else if (z < 0.74f) step + 1 else step
-                                if (n != step && n in STEPS.indices) { step = n; z = 1f; m.prefs.edit().putInt("sutun", n).apply(); hap.performHapticFeedback(HapticFeedbackType.SegmentTick) }
+                                if (n > STEPS.lastIndex && src == Src.All && heads) { m.scale = 1; z = 1f; hap.performHapticFeedback(HapticFeedbackType.SegmentTick) }
+                                else if (n != step && n in STEPS.indices) { step = n; z = 1f; m.prefs.edit().putInt("sutun", n).apply(); hap.performHapticFeedback(HapticFeedbackType.SegmentTick) }
                             }
                         } while (e.changes.any { it.pressed })
                     }
@@ -227,56 +264,18 @@ fun Grid(m: Model, src: Src, shots: List<Shot>, pad: PaddingValues, state: LazyG
                         val on = s.id in m.sel
                         Tile(
                             s,
-                            Modifier.animateItem().clickable(remember { MutableInteractionSource() }, null, onClickLabel = if (m.picking) tr("seç", "select") else tr("aç", "open")) { if (m.picking) m.toggle(s.id) else m.go(Page.View(src, s.id)) }
+                            Modifier.animateItem().graphicsLayer { alpha = if (m.flying == s.id) 0f else 1f }.clickable(remember { MutableInteractionSource() }, null, onClickLabel = if (m.picking) tr("seç", "select") else tr("aç", "open")) { if (m.picking) m.toggle(s.id) else m.go(Page.View(src, s.id)) }
                                 .semantics { contentDescription = say(s); if (m.picking) selected = on },
                             m.picking, on, cols > 8,
                             when (src) { Src.Trash -> trn(maxOf(0, ((s.expires * 1000 - System.currentTimeMillis()) / 86_400_000).toInt()), "%d gün", "%d day", "%d days"); Src.Big -> sizeText(s.size, lang); else -> null },
+                            m.whole,
                         )
                     }
                 }
             }
         }
         LaunchedEffect(pull != 0f) { while (isActive && pull != 0f) { state.scrollBy(pull); delay(16) } }
-        if (shots.size > 60) FastScroll(state, flat, lead, pad)
-    }
-}
-
-@Composable
-private fun BoxScope.FastScroll(state: LazyGridState, flat: List<Cell>, lead: Int, pad: PaddingValues) {
-    val scope = rememberCoroutineScope()
-    val hap = LocalHapticFeedback.current
-    var drag by remember { mutableStateOf<Float?>(null) }
-    var seen by remember { mutableStateOf(false) }
-    val at by remember(flat) { derivedStateOf { state.firstVisibleItemIndex } }
-    val total = flat.size + lead
-    val moving = state.isScrollInProgress
-    LaunchedEffect(moving, drag) { if (moving || drag != null) seen = true else { delay(1200); seen = false } }
-    val alpha by animateFloatAsState(if (seen) 1f else 0f, label = "kaydir")
-    BoxWithConstraints(Modifier.align(Alignment.CenterEnd).fillMaxHeight().padding(top = pad.calculateTopPadding(), bottom = pad.calculateBottomPadding())) {
-        val h = with(LocalDensity.current) { (maxHeight - 52.dp).toPx() }.coerceAtLeast(1f)
-        val vis by remember { derivedStateOf { state.layoutInfo.visibleItemsInfo.size } } // kaydırırken her karede değil, sayı değişince
-        val f = drag ?: (at.toFloat() / (total - vis).coerceAtLeast(1)).coerceIn(0f, 1f)
-        val c = flat.getOrNull((if (drag != null) (f * total).toInt() else at) - lead) ?: flat.firstOrNull()
-        val day = when (c) { is Cell.Head -> c.date; is Cell.Item -> c.shot.day; null -> null }
-        val text = day?.let { dayText(it, Group.MONTH) } ?: ""
-        LaunchedEffect(text) { if (drag != null) hap.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick) }
-        Row(Modifier.offset { androidx.compose.ui.unit.IntOffset(0, (f * h).toInt()) }.graphicsLayer { this.alpha = alpha }, verticalAlignment = Alignment.CenterVertically) {
-            if (drag != null) T(text, 15.sp, 700, modifier = Modifier.padding(end = 10.dp).glass(CircleShape).padding(horizontal = 16.dp, vertical = 9.dp))
-            Box(
-                // Görünmezken dokunuşları yutmasın diye dinleyici yalnız görünürken takılır.
-                Modifier.width(34.dp).size(34.dp, 52.dp).then(
-                    if (seen) Modifier.pointerInput(total) {
-                        detectVerticalDragGestures({ drag = (state.firstVisibleItemIndex.toFloat() / total).coerceIn(0f, 1f) }, { drag = null }, { drag = null }) { ch, d ->
-                            ch.consume()
-                            val n = ((drag ?: 0f) + d / h).coerceIn(0f, 1f)
-                            drag = n
-                            scope.launch { state.scrollToItem((n * (total - 1)).toInt()) }
-                        }
-                    } else Modifier,
-                ),
-                Alignment.CenterEnd,
-            ) { Box(Modifier.padding(end = 4.dp).size(6.dp, 46.dp).clip(CircleShape).background(Skin.now.dim)) }
-        }
+        if (shots.size > 24 && heads) Rail(state, flat, lead, pad)
     }
 }
 
@@ -285,32 +284,47 @@ private fun BoxScope.FastScroll(state: LazyGridState, flat: List<Cell>, lead: In
 fun Home(m: Model) {
     val b = rememberBackdrop()
     val grid = rememberLazyGridState()
+    val keep = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+    var sift by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     BackHandler(m.picking || m.tab != 0) { m.back() }
     Box(Modifier.fillMaxSize().background(Skin.now.bg)) {
         Box(Modifier.fillMaxSize().backdrop(b).background(Skin.now.bg)) {
-            when (m.tab) {
-                0 -> Timeline(m, grid)
-                1 -> AlbumsTab(m)
-                2 -> SearchTab(m)
-                else -> ToolsTab(m)
+            AnimatedContent(m.tab, transitionSpec = { (fadeIn(tween(190, 50)) + scaleIn(tween(220), .975f)).togetherWith(fadeOut(tween(110))) }, label = "sekme") { t ->
+                keep.SaveableStateProvider(t) {
+                    when (t) {
+                        0 -> Timeline(m, grid)
+                        1 -> AlbumsTab(m)
+                        2 -> SearchTab(m)
+                        else -> ToolsTab(m)
+                    }
+                }
             }
         }
         CompositionLocalProvider(LocalBackdrop provides b) {
-            if (m.tab == 0) TopBar(m, tr("Fotoğraflar", "Photos"), Src.All)
+            if (m.tab == 0) TopBar(m, tr("Fotoğraflar", "Photos"), Src.All) {
+                val on = m.sift != Sift.ALL || m.noShots || m.byAdded
+                IconBtn(Ic.funnelSimple, tr("Süz ve sırala", "Filter and sort"), color = if (on) Skin.now.accent else Skin.now.text, chosen = on) { sift = true }
+            }
             if (m.tab == 2 && m.picking) TopBar(m, "", Src.Found(m.search))
             AnimatedVisibility(!m.picking, Modifier.align(Alignment.BottomCenter), fadeIn() + slideInVertically { it / 2 }, fadeOut() + slideOutVertically { it / 2 }) {
-                Row(Modifier.navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp).widthIn(max = 480.dp).fillMaxWidth().glass(CircleShape).padding(horizontal = 8.dp, vertical = 4.dp), Arrangement.SpaceBetween) {
+                Column(Modifier.navigationBarsPadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+                AnimatedVisibility(m.tab == 0 && m.ready && m.timeline.isNotEmpty()) {
+                    Segments(listOf(tr("Yıllar", "Years"), tr("Aylar", "Months"), tr("Tümü", "All")), m.scale, Modifier.width(264.dp)) { n -> if (n == 2 && m.scale == 2) scope.launch { grid.animateScrollToItem(0) }; m.scale = n }
+                }
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp).widthIn(max = 480.dp).fillMaxWidth().glass(CircleShape).padding(horizontal = 8.dp, vertical = 4.dp), Arrangement.SpaceBetween) {
                     val t = listOf(Triple(Ic.images, tr("Fotoğraflar", "Photos"), 0), Triple(Ic.squaresFour, tr("Albümler", "Albums"), 1), Triple(Ic.magnifyingGlass, tr("Ara", "Search"), 2), Triple(Ic.slidersHorizontal, tr("Araçlar", "Tools"), 3))
                     for ((i, l, n) in t) Tool(i, l, if (m.tab == n) Skin.now.accent else Skin.now.dim, m.tab == n, chosen = m.tab == n, modifier = Modifier.weight(1f)) {
                         if (m.tab == n && n == 0) scope.launch { grid.scrollToItem(0) }
                         m.tab = n
                     }
                 }
+                }
             }
             if (m.picking) PickBar(m, if (m.tab == 2) Src.Found(m.search) else Src.All, Modifier.align(Alignment.BottomCenter))
         }
     }
+    if (sift) SiftSheet(m) { sift = false }
 }
 
 /** Seçim sırasında sayıyı ve "tümünü seç"i, değilse başlığı gösteren üst çubuk. */
@@ -337,18 +351,36 @@ fun TopBar(m: Model, title: String, src: Src, back: (() -> Unit)? = null, action
 
 @Composable
 private fun Timeline(m: Model, grid: LazyGridState) {
-    val v = m.timeline
+    val scope = rememberCoroutineScope()
+    val v = m.main
     if (!m.ready) return
+    if (v.isEmpty() && m.timeline.isNotEmpty()) return Empty(Ic.funnelSimple, tr("Bu süzgeçle eşleşen öğe yok", "Nothing matches this filter"), "") { Pill(tr("Süzgeci kaldır", "Clear filter"), main = true) { m.sift = Sift.ALL; m.setGrid(shots = false) } }
     if (v.isEmpty()) return Empty(Ic.images, tr("Burada henüz bir şey yok", "Nothing here yet"), if (m.access == Access.PART) tr("Better yalnızca seçtiğiniz fotoğrafları görebiliyor.", "Better can only see the photos you selected.") else tr("Çektiğiniz fotoğraf ve videolar tarih sırasıyla burada durur.", "Your photos and videos will appear here by date.")) { if (m.access == Access.PART) AccessPill() }
-    Grid(m, Src.All, v, barPadding(68.dp, 96.dp), grid) {
+    // Yıllar ve aylar çekim tarihine göredir; sıralama yalnız "Tümü"nü etkiler.
+    val dated = if (m.byAdded) remember(v) { v.sortedByDescending { it.taken } } else v
+    val years = rememberLazyListState()
+    val months = rememberLazyListState()
+    val pad = barPadding(76.dp, 150.dp)
+    AnimatedContent(if (m.picking) 2 else m.scale, transitionSpec = {
+        // Yakınlaşırken içerik büyüyerek gelir, uzaklaşırken küçülerek.
+        val k = if (targetState > initialState) .86f else 1.12f
+        (fadeIn(tween(230)) + scaleIn(spring(.9f, 380f), k)).togetherWith(fadeOut(tween(160)) + scaleOut(tween(230), 2f - k))
+    }, label = "olcek") { scale -> when (scale) {
+    0 -> YearsView(dated, years, pad) { d ->
+        // Aylar henüz ekranda değil; kaydırma ilk ölçümüne bırakılır.
+        months.requestScrollToItem(spans(dated, false).indexOfFirst { it.date.year == d.year }.coerceAtLeast(0))
+        m.scale = 1
+    }
+    1 -> MonthsView(dated, months, pad, { m.extras[it.id]?.place ?: "" }) { d -> m.jump = d; m.scale = 2 }
+    else -> Grid(m, Src.All, v, barPadding(68.dp, 150.dp), grid, heads = !m.byAdded) {
         Column {
             if (m.access == Access.PART) Row(Modifier.fillMaxWidth().padding(12.dp).clip(RoundedCornerShape(18.dp)).background(Skin.now.card).padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                 T(tr("Yalnızca seçtiğiniz fotoğraflar görünüyor.", "Only the photos you selected are shown."), 14.sp, modifier = Modifier.weight(1f))
                 AccessPill()
             }
-            Memories(m)
+            if (m.sift == Sift.ALL) Memories(m)
         }
-    }
+    } } }
 }
 
 /** Geçmiş yıllarda bugüne denk gelen günler. */
@@ -395,6 +427,7 @@ fun PickBar(m: Model, src: Src, modifier: Modifier = Modifier) {
         "paylas" -> ShareSheet(m, remember { v() }, close)
         "album" -> AlbumSheet(m, remember { v() }, close)
         "etiket" -> TagSheet(m, remember { v() }, close)
+        "aciklama" -> { val p = remember { v() }; AskText(tr("Açıklama", "Caption"), m.extras[p.firstOrNull()?.id]?.caption ?: "", tr("Kaydet", "Save"), close = close) { m.caption(p, it); m.unpick() } }
         "klasor" -> FolderSheet(m, remember { v() }, close)
         "donustur" -> ConvertSheet(m, remember { v() }, close)
         "diger" -> Sheet(close) {
@@ -407,6 +440,9 @@ fun PickBar(m: Model, src: Src, modifier: Modifier = Modifier) {
                 Line(tr("Slayt gösterisi", "Slideshow"), icon = Ic.slideshow) { val ids = p.map { it.id }; m.unpick(); m.go(Page.Slides(ids, 0)) }
                 if (pics.size in 2..9) Line(tr("Kolaj yap", "Make a collage"), icon = Ic.layout) { val ids = pics.map { it.id }; m.unpick(); m.go(Page.Collage(ids)) }
                 if (pics.isNotEmpty()) Line(tr("Boyutlandır ve dönüştür", "Resize and convert"), icon = Ic.fileImage) { sheet = "donustur" }
+                m.copied?.let { q -> if (pics.isNotEmpty()) Line(tr("Son düzenlemeyi uygula", "Paste last edits"), tr("Renk ayarları yeni kopyalara uygulanır", "Applies the colour edits to new copies"), Ic.magicWand) { m.pasteEdit(pics, q); m.unpick(); close() } }
+                Line(tr("Açıklama yaz", "Add caption"), icon = Ic.notePencil) { sheet = "aciklama" }
+                Line(tr("Tarihi düzelt", "Adjust date"), tr("Hepsi aynı kadar kayar; dosyalar değişmez", "All shift by the same amount; files do not change"), Ic.calendarDots) { close(); askDate(c, p[0].taken) { m.redate(p, it); m.unpick() } }
                 if (src == Src.Hidden) Line(tr("Gizlemeyi kaldır", "Unhide"), icon = Ic.eye) { m.hide(p, false); close() }
                 else Line(tr("Gizle", "Hide"), tr("Better'da gizlenir; dosya yerinde kalır", "Hidden in Better; the file stays in place"), Ic.eyeSlash) { m.hide(p, true); close() }
             }

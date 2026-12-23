@@ -17,12 +17,15 @@ android {
         applicationId = "io.github.ruacoronal.better"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
+        debug { ndk { abiFilters += "x86_64" } }
         release {
+            // Tanıma motorları her işlemci için ayrı dosyadır; dağıtılan APK yalnız 64 bit ARM taşır. Öykünücü denemesi: BETTER_ABI=x86_64
+            ndk { abiFilters += System.getenv("BETTER_ABI") ?: "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
@@ -67,5 +70,10 @@ dependencies {
     implementation("io.coil-kt.coil3:coil-compose:$coil")
     implementation("io.coil-kt.coil3:coil-gif:$coil")
     implementation("com.google.zxing:core:3.6.0")
+    // Üçü de telefonda çalışır; INTERNET izni bildirimde silinir.
+    // Model uygulamanın içinde; LiteRT'nin Play'den model indiren takımı (WorkManager, açılışta çalışma izni) alınmaz.
+    implementation("com.google.ai.edge.litert:litert:2.4.2") { exclude(group = "com.google.android.play") }
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
     testImplementation("junit:junit:4.13.2")
 }

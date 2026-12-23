@@ -236,7 +236,7 @@ fun TrimPage(m: Model, id: Long) = CompositionLocalProvider(Skin.local provides 
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun TrimBody(m: Model, id: Long) {
-    val s = m.find(id) ?: return LaunchedEffect(Unit) { m.back() }.let { }
+    val s = m.find(id) ?: return LaunchedEffect(Unit) { m.stack.lastOrNull { it is Page.Trim && it.id == id }?.let(m::drop) }.let { }
     val c = LocalContext.current
     val p = rememberPlayer(m)
     var a by remember { mutableFloatStateOf(0f) }

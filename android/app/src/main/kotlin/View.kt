@@ -32,6 +32,15 @@ import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -48,50 +57,144 @@ fun ViewPage(m: Model, p: Page.View) {
         ids = p.list?.filter { m.find(it) != null } ?: withContext(Dispatchers.Default) { m.list(p.src).map { it.id } }
     }
     val v = ids ?: listOf(p.id)
-    if (ids != null && v.isEmpty()) { LaunchedEffect(Unit) { m.back() }; return }
-    var cur by remember { mutableLongStateOf(p.id) }
-    var last by remember { mutableIntStateOf(0) }
+    if (ids != null && v.isEmpty()) { LaunchedEffect(Unit) { m.drop(p) }; return }
+    var cur by rememberSaveable { mutableLongStateOf(p.id) }
+    var last by rememberSaveable { mutableIntStateOf(0) }
+    val fly = rememberFlight(m, p, cur)
     key(ids != null) {
         val start = v.indexOf(cur).let { if (it >= 0) it else last.coerceIn(v.indices) }
         val pager = rememberPagerState(start) { v.size }
         LaunchedEffect(pager.currentPage, v) { v.getOrNull(pager.currentPage)?.let { cur = it; last = pager.currentPage } }
         // Liste değişince (silme, yeni çekim) aynı fotoğrafta kalınır.
         LaunchedEffect(v) { val i = v.indexOf(cur); if (i >= 0 && i != pager.currentPage) pager.scrollToPage(i) }
-        Viewer(m, p.src, v, pager)
+        Viewer(m, p, v, pager, fly)
+    }
+}
+
+/** Fotoğrafın ızgaradaki karesi ile tam ekran arasındaki uçuşu ve aşağı çekme hareketi. */
+@Stable
+class Flight(private val m: Model, private val p: Page.View) {
+    /** 0: karesinde, 1: tam ekran. */
+    val open = Animatable(0f)
+    val slide = Animatable(Offset.Zero, Offset.VectorConverter)
+    /** Uçulan kare; bilinmiyorsa yalnız solarak açılıp kapanır. */
+    var spot by mutableStateOf<Rect?>(null)
+    var leaving by mutableStateOf(false)
+        private set
+    val still get() = open.value == 1f && slide.value == Offset.Zero && !leaving
+
+    suspend fun close(id: Long, z: Zoom?) = coroutineScope {
+        if (leaving) return@coroutineScope
+        leaving = true
+        val b = m.boards.lastOrNull()
+        if (b != null && b.spot(id) == null) { b.show(id); withFrameNanos { } }
+        spot = b?.spot(id)
+        if (z != null && z.zoomed) { launch { z.at.animateTo(Offset.Zero, spring(1f, 600f)) }; launch { z.k.animateTo(1f, spring(1f, 600f)) } }
+        launch { slide.animateTo(Offset.Zero, spring(1f, 420f)) }
+        open.animateTo(0f, spring(1f, 420f, .002f))
+        m.flying = 0
+        m.drop(p)
     }
 }
 
 @Composable
-private fun Viewer(m: Model, src: Src, v: List<Long>, pager: PagerState) {
+private fun rememberFlight(m: Model, p: Page.View, cur: Long): Flight {
+    val f = remember { Flight(m, p) }
+    // Ekran dönünce uçuş yinelenmez.
+    var done by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        if (done) { f.open.snapTo(1f); return@LaunchedEffect }
+        f.spot = m.boards.lastOrNull()?.spot(p.id)
+        f.open.animateTo(1f, spring(.88f, 340f, .002f))
+        done = true
+    }
+    LaunchedEffect(cur) { if (!f.leaving) m.flying = cur }
+    DisposableEffect(Unit) { onDispose { m.flying = 0 } }
+    return f
+}
+
+/** Görüntünün ortasından ölçülen, köşeleri yuvarlak pencere. */
+private class Window(val w: Float, val h: Float, val r: Float) : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density) =
+        Outline.Rounded(RoundRect((size.width - w) / 2, (size.height - h) / 2, (size.width + w) / 2, (size.height + h) / 2, CornerRadius(r)))
+}
+
+private fun Modifier.flight(f: Flight, s: Shot, whole: Boolean) = graphicsLayer {
+    val t = f.open.value
+    val d = f.slide.value
+    val far = (1f - d.y / 3000f).coerceIn(.6f, 1f)
+    val spot = f.spot
+    if (spot == null) {
+        alpha = t.coerceIn(0f, 1f)
+        val k = (.92f + .08f * t) * far
+        scaleX = k; scaleY = k; translationX = d.x; translationY = d.y
+        return@graphicsLayer
+    }
+    val ar = if (s.w > 0 && s.h > 0) s.w.toFloat() / s.h else 1f
+    val fit = if (size.width / size.height > ar) Size(size.height * ar, size.height) else Size(size.width, size.width / ar)
+    // Kare, fotoğrafın ortasını kırpar; kendi oranında gösterimde bütün fotoğraf sığar.
+    val k0 = if (whole) minOf(spot.width / fit.width, spot.height / fit.height) else maxOf(spot.width / fit.width, spot.height / fit.height)
+    val k = (k0 + (far - k0) * t).coerceAtLeast(.01f)
+    scaleX = k; scaleY = k
+    translationX = (spot.center.x - size.width / 2) * (1 - t) + d.x * t
+    translationY = (spot.center.y - size.height / 2) * (1 - t) + d.y * t
+    if (t < .999f) {
+        val u = t.coerceIn(0f, 1f)
+        val w0 = minOf(spot.width / k0, fit.width)
+        val h0 = minOf(spot.height / k0, fit.height)
+        clip = true
+        shape = Window(w0 + (fit.width - w0) * u, h0 + (fit.height - h0) * u, 6.dp.toPx() * (1 - u) / k)
+    }
+}
+
+@Composable
+private fun Viewer(m: Model, p: Page.View, v: List<Long>, pager: PagerState, fly: Flight) {
+    val src = p.src
     val c = LocalContext.current
     val s = v.getOrNull(pager.currentPage)?.let { m.find(it) } ?: return
     var bars by remember { mutableStateOf(true) }
     var sheet by remember { mutableStateOf("") }
-    var slide by remember { mutableFloatStateOf(0f) }
+    /** Parmak şeritteyken: yalnız küçük resimler gösterilir, video açılmaz. */
+    var scrub by remember { mutableStateOf(false) }
+    val lifts = remember { Lifts() }
+    val texts = remember { Texts() }
+    val zooms = remember { HashMap<Long, Zoom>() }
     val scope = rememberCoroutineScope()
+    val hap = LocalHapticFeedback.current
     val player = rememberPlayer(m)
     val pip = inPip.value
-    BackHandler { m.back() }
+    val leave = { scope.launch { player.pause(); fly.close(s.id, zooms[s.id]) }; Unit }
+    BackHandler { if (texts.on) texts.clear() else if (lifts.up != null) lifts.clear() else leave() }
     ImmersiveBars(bars && !pip)
-    LaunchedEffect(s.id) { if (!s.video) player.release() }
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = (1f - slide / 900f).coerceIn(0.3f, 1f)))) {
-        HorizontalPager(pager, Modifier.fillMaxSize().graphicsLayer { translationY = slide; val k = (1f - slide / 3000f).coerceIn(0.7f, 1f); scaleX = k; scaleY = k }, key = { v.getOrElse(it) { _ -> -it.toLong() } }, beyondViewportPageCount = 1, pageSpacing = 16.dp) { i ->
+    LaunchedEffect(s.id) { if (!s.video) player.release(); lifts.clear(); texts.clear() }
+    LaunchedEffect(s.id, scrub) { if (!scrub && src != Src.Trash && src != Src.Hidden) { delay(700); m.saw(s.id) } }
+    Box(Modifier.fillMaxSize().drawBehind { drawRect(Color.Black, alpha = (fly.open.value * (1f - fly.slide.value.y / 900f)).coerceIn(0f, 1f)) }) {
+        HorizontalPager(pager, Modifier.fillMaxSize().flight(fly, s, m.whole), key = { v.getOrElse(it) { _ -> -it.toLong() } }, beyondViewportPageCount = 1, pageSpacing = 16.dp, userScrollEnabled = !texts.on && lifts.up == null) { i ->
             val q = v.getOrNull(i)?.let { m.find(it) } ?: return@HorizontalPager
             val z = remember { Zoom() }
-            val here = pager.settledPage == i
-            LaunchedEffect(pager.settledPage) { if (!here) z.reset() }
-            Zoomable(z, q.w, q.h, { bars = !bars }, if (q.video) { o -> player.jump(o.x, z.box.width) } else null, { y, end ->
-                slide = y
-                if (end) { if (y > 260) m.back() else scope.launch { animate(y, 0f) { a, _ -> slide = a } } }
+            DisposableEffect(q.id) { zooms[q.id] = z; onDispose { if (zooms[q.id] === z) zooms.remove(q.id) } }
+            val here = pager.settledPage == i && !scrub
+            LaunchedEffect(pager.settledPage) { if (pager.settledPage != i) z.reset() }
+            Zoomable(z, q.w, q.h, { if (lifts.up != null) lifts.clear() else if (texts.on) texts.pick(null) else bars = !bars }, if (q.video) { o -> player.jump(o.x, z.box.width) } else null, if (texts.on || lifts.up != null) null else { d, end ->
+                scope.launch {
+                    if (!end) { if (fly.slide.value == Offset.Zero && m.boards.lastOrNull()?.spot(q.id) == null) m.boards.lastOrNull()?.show(q.id); fly.slide.snapTo(d) }
+                    else if (d.y > 220) leave() else fly.slide.animateTo(Offset.Zero, spring(.8f, 420f))
+                }
+            }, if (q.gif || texts.on || q.video && player.playing) null else { o ->
+                hap.performHapticFeedback(HapticFeedbackType.LongPress)
+                scope.launch { lifts.lift(c, m, q, o, if (q.video) player.pos else -1) }
             }) {
-                Picture(q)
-                if (q.video) VideoPane(player, q, here, m) else Sharp(z, q, here)
+                Picture(q, !scrub)
+                if (q.video) VideoPane(player, q, here, m) else if (here) { Sharp(z, q, true); Motion(q, m) }
+                if (i == pager.currentPage) { LiftLayer(lifts, z); TextLayer(texts, z) }
             }
         }
         if (!pip) {
-            AnimatedVisibility(bars && slide == 0f, Modifier.align(Alignment.TopCenter), fadeIn(tween(160)), fadeOut(tween(160))) {
+            LiftMenu(lifts, m, s)
+            TextMenu(texts, m)
+            AnimatedVisibility(bars && fly.still && lifts.up == null && !texts.on, Modifier.align(Alignment.TopCenter), fadeIn(tween(160)), fadeOut(tween(160))) {
                 Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xB3000000), Color.Transparent))).topEdge().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)).padding(horizontal = 6.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconBtn(Ic.caretLeft, tr("Geri", "Back"), color = Color.White) { m.back() }
+                    IconBtn(Ic.caretLeft, tr("Geri", "Back"), color = Color.White) { leave() }
                     Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
                         T(dayText(s.day), 16.sp, 700, Color.White, max = 1)
                         T(at(s.taken, "HH:mm") + (if (s.album.isNotEmpty()) " · " + s.album else ""), 13.sp, color = Color(0xCCFFFFFF), max = 1)
@@ -100,10 +203,14 @@ private fun Viewer(m: Model, src: Src, v: List<Long>, pager: PagerState) {
                     IconBtn(Ic.info, tr("Bilgi", "Details"), color = Color.White) { sheet = "bilgi" }
                 }
             }
-            AnimatedVisibility(bars && slide == 0f, Modifier.align(Alignment.BottomCenter), fadeIn(tween(160)), fadeOut(tween(160))) {
+            AnimatedVisibility(bars && fly.still && lifts.up == null && !texts.on, Modifier.align(Alignment.BottomCenter), fadeIn(tween(160)), fadeOut(tween(160))) {
                 Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xCC000000)))).navigationBarsPadding().windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)), horizontalAlignment = Alignment.CenterHorizontally) {
                     if (s.video) VideoBar(player, s) { sheet = it }
-                    if (v.size > 1) Strip(m, v, pager)
+                    // Yazısı olduğu bilinen fotoğrafta düğme kendiliğinden çıkar; her fotoğrafta "Diğer" listesinden de açılır.
+                    if (!s.video && !scrub && (m.extras[s.id]?.words?.length ?: 0) >= 3) Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), Arrangement.End) {
+                        Pill(tr("Yazıyı seç", "Select text"), icon = Ic.scan) { scope.launch { texts.start(c, m, s) } }
+                    }
+                    if (v.size > 1) Strip(m, v, pager, scrub) { scrub = it }
                     Row(Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp), Arrangement.SpaceEvenly) {
                         val w = Color.White
                         if (src == Src.Trash) {
@@ -127,6 +234,7 @@ private fun Viewer(m: Model, src: Src, v: List<Long>, pager: PagerState) {
         "paylas" -> ShareSheet(m, listOf(s), close)
         "album" -> AlbumSheet(m, listOf(s), close)
         "etiket" -> TagSheet(m, listOf(s), close)
+        "aciklama" -> AskText(tr("Açıklama", "Caption"), m.extras[s.id]?.caption ?: "", tr("Kaydet", "Save"), close = close) { m.caption(listOf(s), it) }
         "klasor" -> FolderSheet(m, listOf(s), close)
         "donustur" -> ConvertSheet(m, listOf(s), close)
         "ad" -> AskText(tr("Dosya adı", "File name"), stem(s.name), tr("Kaydet", "Save"), close = close) { m.rename(s, it) }
@@ -139,7 +247,10 @@ private fun Viewer(m: Model, src: Src, v: List<Long>, pager: PagerState) {
                 Line(tr("Klasöre taşı ya da kopyala", "Move or copy to a folder"), icon = Ic.folderOpen) { sheet = "klasor" }
                 if (!s.video) {
                     Line(tr("Boyutlandır ve dönüştür", "Resize and convert"), icon = Ic.fileImage) { sheet = "donustur" }
+                    Line(tr("Fotoğraftaki yazıyı seç", "Select text in photo"), icon = Ic.scan) { close(); scope.launch { texts.start(c, m, s) } }
                     Line(tr("QR ya da barkod oku", "Read QR code or barcode"), icon = Ic.qrCode) { sheet = "qr" }
+                    Line(tr("Yazdır ya da PDF yap", "Print or save as PDF"), icon = Ic.printer) { close(); printPhoto(c, s) }
+                    m.copied?.let { q -> Line(tr("Son düzenlemeyi uygula", "Paste last edits"), icon = Ic.magicWand) { m.pasteEdit(listOf(s), q); close() } }
                     Line(tr("Duvar kâğıdı yap", "Set as wallpaper"), icon = Ic.deviceMobile) { runCatching { c.startActivity(WallpaperManager.getInstance(c).getCropAndSetWallpaperIntent(s.uri)) }.onFailure { m.note = tr("Bu dosya duvar kâğıdı yapılamadı.", "This file cannot be used as wallpaper.") }; close() }
                 }
                 Line(tr("Slayt gösterisi", "Slideshow"), icon = Ic.slideshow) { close(); m.go(Page.Slides(v, pager.currentPage)) }
@@ -153,34 +264,64 @@ private fun Viewer(m: Model, src: Src, v: List<Long>, pager: PagerState) {
 
 /** Önce hazır küçük resim, sonra ekran boyutunda görüntü: kaydırırken boş kare görünmez. */
 @Composable
-fun Picture(s: Shot) {
+fun Picture(s: Shot, full: Boolean = true) {
     val c = LocalContext.current
-    AsyncImage(s.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-    if (!s.video) {
+    AsyncImage(s.thumb, if (full && !s.video) null else say(s), Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+    if (!s.video && full) {
         val r = remember(s.id, s.stamp) { ImageRequest.Builder(c).data(s.uri).memoryCacheKey("t${s.id}:${s.stamp}").crossfade(false).build() }
         AsyncImage(r, say(s), Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
     }
 }
 
-/** Altta gezinme şeridi. */
+/**
+ * Altta gezinme şeridi. Parmak şeritteyken ortaya gelen küçük resim ekrandaki fotoğraf olur; şerit durunca fotoğraf şeridi sürer.
+ */
 @Composable
-private fun Strip(m: Model, v: List<Long>, pager: PagerState) {
+private fun Strip(m: Model, v: List<Long>, pager: PagerState, scrub: Boolean, set: (Boolean) -> Unit) {
     val st = rememberLazyListState(pager.currentPage)
     val scope = rememberCoroutineScope()
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val side = (maxWidth - 40.dp) / 2
-        LaunchedEffect(pager.currentPage) { if (abs(st.firstVisibleItemIndex - pager.currentPage) > 30) st.scrollToItem(pager.currentPage) else st.animateScrollToItem(pager.currentPage) }
-        LazyRow(state = st, contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+    val hap = LocalHapticFeedback.current
+    val held by st.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(held) {
+        if (held) set(true)
+        else if (scrub) {
+            // Savrulan şerit kendiliğinden durana kadar beklenir.
+            snapshotFlow { st.isScrollInProgress }.first { !it }
+            set(false)
+        }
+    }
+    LaunchedEffect(scrub) {
+        if (scrub) snapshotFlow { st.middle() }.collect { i ->
+            if (i >= 0 && i != pager.currentPage) { pager.scrollToPage(i); hap.performHapticFeedback(HapticFeedbackType.SegmentFrequentTick) }
+        }
+    }
+    LaunchedEffect(pager.currentPage, scrub) {
+        if (scrub) return@LaunchedEffect
+        if (abs(st.firstVisibleItemIndex - pager.currentPage) > 40) st.scrollToItem(pager.currentPage) else st.animateScrollToItem(pager.currentPage)
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 2.dp).semantics { testTagsAsResourceId = true }) {
+        val side = (maxWidth - 46.dp) / 2
+        LazyRow(Modifier.testTag("serit"), state = st, contentPadding = PaddingValues(horizontal = side), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             itemsIndexed(v, { _, id -> id }) { i, id ->
                 val q = m.find(id)
                 val on = i == pager.currentPage
-                val w by animateDpAsState(if (on) 40.dp else 28.dp, label = "serit")
-                Box(Modifier.size(w, 44.dp).clip(RoundedCornerShape(6.dp)).background(Color(0x33FFFFFF)).clickable(onClickLabel = q?.let { say(it) }) { scope.launch { pager.scrollToPage(i) } }) {
-                    if (q != null) AsyncImage(q.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                }
+                val w by animateDpAsState(if (on && !scrub) 46.dp else 30.dp, spring(.8f, 500f), label = "serit")
+                val up by animateFloatAsState(if (on && scrub) 1f else 0f, spring(.7f, 700f), label = "ortadaki")
+                Box(
+                    Modifier.size(w, 50.dp).graphicsLayer { val k = 1f + .12f * up; scaleX = k; scaleY = k; transformOrigin = TransformOrigin(.5f, 1f) }.clip(RoundedCornerShape(6.dp)).background(Color(0x33FFFFFF))
+                        .then(if (on) Modifier.border(1.5.dp, Color.White, RoundedCornerShape(6.dp)) else Modifier)
+                        .clickable(onClickLabel = q?.let { say(it) }) { scope.launch { if (abs(i - pager.currentPage) == 1) pager.animateScrollToPage(i) else pager.scrollToPage(i) } },
+                ) { if (q != null) AsyncImage(q.thumb, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             }
         }
     }
+}
+
+/** Şeridin ortasına en yakın öğe. */
+private fun LazyListState.middle(): Int {
+    val l = layoutInfo
+    val c = (l.viewportStartOffset + l.viewportEndOffset) / 2
+    return l.visibleItemsInfo.minByOrNull { abs(it.offset + it.size / 2 - c) }?.index ?: -1
 }
 
 fun at(ms: Long, p: String): String = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern(p, lang))
@@ -196,11 +337,10 @@ fun ImmersiveBars(show: Boolean) {
         }
         onDispose { w.insetsController?.show(android.view.WindowInsets.Type.systemBars()) }
     }
-    val dark = Skin.now.dark
-    DisposableEffect(Unit) {
+    // Geri dönüş rengini ana kabuk belirler (Main.kt, Shell).
+    LaunchedEffect(Unit) {
         val f = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
         w.insetsController?.setSystemBarsAppearance(0, f)
-        onDispose { if (!dark) w.insetsController?.setSystemBarsAppearance(f, f) }
     }
 }
 
@@ -247,13 +387,16 @@ private fun InfoBody(m: Model, s: Shot, k: Facts, close: () -> Unit, go: (String
         T(s.day.format(DateTimeFormatter.ofPattern("d MMMM yyyy EEEE", lang)) + ", " + at(s.taken, "HH:mm"), 18.sp, 700)
         Stars(x.rating) { m.rate(listOf(s), it) }
         Card {
+            Line(x.caption.ifEmpty { tr("Açıklama ekle", "Add a caption") }, null, Ic.notePencil, if (x.caption.isEmpty()) Skin.now.accent else Skin.now.text) { go("aciklama") }
+            Line(tr("Tarihi düzelt", "Adjust date"), if (s.filed != 0L) tr("Dosyadaki tarih: ", "Date in file: ") + at(s.filed, "d MMMM yyyy HH:mm") else null, Ic.calendarDots) { close(); askDate(c, s.taken) { m.redate(listOf(s), it) } }
+            if (s.filed != 0L) Line(tr("Özgün tarihe dön", "Restore original date"), icon = Ic.clockCounterClockwise) { m.redate(listOf(s), 0); close() }
             val mp = s.w.toLong() * s.h / 1e6
             Line(s.name, listOfNotNull(if (s.w > 0) "${s.w}×${s.h}" else null, if (mp >= 0.1 && !s.video) String.format(lang, "%.1f MP", mp) else null, sizeText(s.size, lang), if (s.video) clock(s.dur) else null).joinToString(" · "), if (s.video) Ic.videoCamera else Ic.imageSquare) { go("ad") }
             Line(s.dir.trimEnd('/').ifEmpty { "/" }, null, Ic.folder)
             if (k.camera.isNotEmpty() || k.shot.isNotEmpty()) Line(k.camera.ifEmpty { tr("Kamera", "Camera") }, listOf(k.shot, k.lens).filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { null }, Ic.aperture)
             k.place?.let { (a, b) ->
                 val t = String.format(Locale.ROOT, "%.5f, %.5f", a, b)
-                Line(tr("Konum", "Location"), t + "\n" + tr("Harita uygulamasında aç", "Open in a map app"), Ic.mapPin) { runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$a,$b?q=$a,$b"))) }.onFailure { m.note = tr("Telefonda harita uygulaması yok.", "There is no map app on this phone.") } }
+                Line(placeOf(a, b)?.let { if (turkish) it.tr + " yakını" else "Near " + it.en } ?: tr("Konum", "Location"), t + "\n" + tr("Harita uygulamasında aç", "Open in a map app"), Ic.mapPin) { runCatching { c.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:$a,$b?q=$a,$b"))) }.onFailure { m.note = tr("Telefonda harita uygulaması yok.", "There is no map app on this phone.") } }
             }
             Line(tr("Etiketler", "Tags"), x.tags.sortedBy(::fold).joinToString(", ").ifEmpty { tr("Etiket ekle", "Add tags") }, Ic.tag) { go("etiket") }
             val al = m.albums.filter { it.aid in x.albums }.joinToString(", ") { it.name }

@@ -34,7 +34,7 @@ Shortcuts and details: [MANUAL.md](MANUAL.md)
 
 ## Android
 
-The native Android gallery (Kotlin, Jetpack Compose, Android 11+) is in the [android](android/BENIOKU.md) folder. `Better-Android-1.0.0.apk` is attached to the [1.6.0 release](../../releases/tag/v1.6.0). It has only been tested on an emulator and is signed with a temporary test key: a later version with a permanent key will need a reinstall.
+The native Android gallery (Kotlin, Jetpack Compose, Android 11+) is in the [android](android/BENIOKU.md) folder. `Better-Android-1.1.0.apk` (64-bit ARM phones) is attached to the [Android 1.1.0 release](../../releases/tag/android-v1.1.0). It has only been tested on an emulator and is signed with a temporary test key: a later version with a permanent key will need a reinstall.
 
 ## Building
 

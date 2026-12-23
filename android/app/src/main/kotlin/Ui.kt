@@ -110,6 +110,13 @@ fun kindName(k: Kind) = when (k) {
     Kind.GIF -> tr("Hareketli resimler", "Animated")
     Kind.PANO -> tr("Panoramalar", "Panoramas")
     Kind.RAW -> "RAW"
+    Kind.SELFIE -> tr("Selfieler", "Selfies")
+    Kind.MOTION -> tr("Hareketli fotoğraflar", "Motion photos")
+    Kind.SLOW -> tr("Ağır çekimler", "Slo-mo")
+    Kind.RECORDING -> tr("Ekran kayıtları", "Screen recordings")
+    Kind.TEXT -> tr("Belgeler ve yazılar", "Documents and text")
+    Kind.RECEIPT -> tr("Fiş ve faturalar", "Receipts")
+    Kind.CODE -> tr("QR kodları", "QR codes")
 }
 
 // ---- Yazı ve simgeler ----
@@ -241,6 +248,26 @@ object Ic {
     const val sortAscending = 0xe444
     const val arrowsHorizontal = 0xeb06
     const val frameCorners = 0xe626
+    const val arrowsDownUp = 0xe098
+    const val magicWand = 0xe6b6
+    const val sticker = 0xe5ac
+    const val scan = 0xebb6
+    const val mapTrifold = 0xe31a
+    const val printer = 0xe3dc
+    const val receipt = 0xe3ec
+    const val calendarDots = 0xe7b4
+    const val funnelSimple = 0xe268
+    const val notePencil = 0xe34c
+    const val clipboardText = 0xe198
+    const val userFocus = 0xe6fc
+    const val timer = 0xe492
+    const val record = 0xe3ee
+    const val eyes = 0xee5c
+    const val phone = 0xe3b8
+    const val envelope = 0xe218
+    const val whatsapp = 0xe5d0
+    const val live = 0xe604
+    const val confetti = 0xe81a
 }
 
 @Composable

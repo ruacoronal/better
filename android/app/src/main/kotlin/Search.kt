@@ -22,7 +22,7 @@ data class Query(
     val empty get() = this == Query()
 }
 
-enum class Kind { PHOTO, VIDEO, SCREENSHOT, GIF, PANO, RAW }
+enum class Kind { PHOTO, VIDEO, SCREENSHOT, GIF, PANO, RAW, SELFIE, MOTION, SLOW, RECORDING, TEXT, RECEIPT, CODE }
 
 private val MONTHS = listOf(
     listOf("ocak", "january", "jan"), listOf("subat", "february", "feb"), listOf("mart", "march", "mar"), listOf("nisan", "april", "apr"),
@@ -34,6 +34,8 @@ private val KINDS = mapOf(
     "video" to Kind.VIDEO, "videolar" to Kind.VIDEO, "videos" to Kind.VIDEO,
     "ekran" to Kind.SCREENSHOT, "screenshot" to Kind.SCREENSHOT, "screenshots" to Kind.SCREENSHOT,
     "gif" to Kind.GIF, "panorama" to Kind.PANO, "pano" to Kind.PANO, "raw" to Kind.RAW, "dng" to Kind.RAW,
+    "selfie" to Kind.SELFIE, "selfies" to Kind.SELFIE, "ozcekim" to Kind.SELFIE, "canli" to Kind.MOTION, "motion" to Kind.MOTION, "belge" to Kind.TEXT, "belgeler" to Kind.TEXT, "documents" to Kind.TEXT,
+    "fis" to Kind.RECEIPT, "fisler" to Kind.RECEIPT, "fatura" to Kind.RECEIPT, "receipt" to Kind.RECEIPT, "receipts" to Kind.RECEIPT, "qr" to Kind.CODE,
 )
 
 private fun size(v: String): Long {
@@ -108,18 +110,25 @@ fun parse(text: String, today: LocalDate = LocalDate.now()): Query {
     return q
 }
 
-fun Shot.isKind(k: Kind) = when (k) {
+fun Shot.isKind(k: Kind, e: Extra = NONE) = when (k) {
     Kind.PHOTO -> !video
     Kind.VIDEO -> video
     Kind.SCREENSHOT -> screenshot
     Kind.GIF -> gif
     Kind.PANO -> pano
     Kind.RAW -> raw
+    Kind.SELFIE -> e.flags and Flag.SELFIE != 0
+    Kind.MOTION -> e.flags and Flag.MOTION != 0
+    Kind.SLOW -> e.flags and Flag.SLOW != 0
+    Kind.RECORDING -> recording
+    Kind.TEXT -> e.flags and Flag.TEXT != 0
+    Kind.RECEIPT -> e.flags and Flag.RECEIPT != 0
+    Kind.CODE -> e.flags and Flag.CODE != 0
 }
 
 fun hits(q: Query, s: Shot, e: Extra, albums: Map<Long, String>): Boolean {
     if (q.fav && !s.fav || e.rating < q.stars || s.size < q.minSize) return false
-    if (q.kinds.isNotEmpty() && q.kinds.none { s.isKind(it) }) return false
+    if (q.kinds.isNotEmpty() && q.kinds.none { s.isKind(it, e) }) return false
     if (q.from != null || q.to != null || q.month > 0) {
         val d = s.day
         if (q.from != null && d < q.from || q.to != null && d > q.to || q.month > 0 && d.monthValue != q.month) return false
@@ -133,5 +142,5 @@ fun hits(q: Query, s: Shot, e: Extra, albums: Map<Long, String>): Boolean {
     if (q.words.isEmpty()) return true
     val name = fold(s.name)
     val cam = fold(e.camera)
-    return q.words.all { w -> name.contains(w) || cam.contains(w) || al.any { it.contains(w) } || tags.any { it.contains(w) } }
+    return q.words.all { w -> name.contains(w) || cam.contains(w) || al.any { it.contains(w) } || tags.any { it.contains(w) } || e.look.contains(" $w") }
 }

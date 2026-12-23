@@ -31,17 +31,30 @@ data class Shot(
     val volume: String = "external_primary",
     /** `taken` gerçekten çekim anı mı, yoksa yalnızca dosyanın değişme anı mı? */
     val dated: Boolean = true,
+    /** Kullanıcı tarihi düzelttiyse dosyadaki özgün çekim anı, yoksa 0. */
+    val filed: Long = 0,
 ) {
+    val origin get() = if (filed != 0L) filed else taken
     val path get() = volume + ":" + dir + name
     val day: LocalDate get() = Instant.ofEpochMilli(taken).atZone(ZoneId.systemDefault()).toLocalDate()
     val gif get() = mime == "image/gif"
     val raw get() = mime.contains("dng") || mime.contains("raw") || mime.startsWith("image/x-")
     val screenshot get() = !video && (dir.contains("screenshot", true) || name.startsWith("screenshot", true) || dir.contains("ekran görüntü", true))
+    val recording get() = video && (dir.contains("screenrec", true) || dir.contains("screen rec", true) || name.startsWith("screen", true) || name.contains("ekran kayd", true))
+    val edited get() = !video && EDITED.containsMatchIn(name)
     val pano get() = !video && w > 0 && h > 0 && maxOf(w, h) >= 2 * minOf(w, h) && maxOf(w, h) >= 3000 && !screenshot
 }
 
-/** Kullanıcının bir öğeye eklediği bilgiler. */
-data class Extra(val rating: Int = 0, val hidden: Boolean = false, val tags: Set<String> = emptySet(), val albums: Set<Long> = emptySet(), val camera: String = "")
+private val EDITED = Regex("(?i)-(düzenlenmiş|edited)(-\\d+| \\(\\d+\\))?\\.")
+
+/** Kullanıcının bir öğeye eklediği bilgiler ve fotoğraftan çıkarılanlar. */
+data class Extra(val rating: Int = 0, val hidden: Boolean = false, val tags: Set<String> = emptySet(), val albums: Set<Long> = emptySet(), val camera: String = "",
+    val caption: String = "", val things: Set<String> = emptySet(), val place: String = "", val flags: Int = 0,
+    /** Fotoğraftan okunan yazı. */
+    val words: String = "",
+    /** Aranabilir her şey: tanınan nesneler, yer, açıklama ve okunan yazı; sadeleştirilmiş, her sözcüğün başında boşluk. */
+    val look: String = "",
+)
 
 val NONE = Extra()
 

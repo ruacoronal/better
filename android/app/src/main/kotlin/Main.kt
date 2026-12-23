@@ -27,7 +27,9 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.*
@@ -51,6 +53,7 @@ import coil3.memory.MemoryCache
 import coil3.request.allowHardware
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 var themeChoice by mutableIntStateOf(0)
@@ -61,6 +64,7 @@ fun secureChanged() { secureTick++ }
 
 class App : Application(), SingletonImageLoader.Factory {
     val db by lazy { base(this) }
+    val seen by lazy { insight(this) }
     val prefs: SharedPreferences by lazy { getSharedPreferences("ayar", MODE_PRIVATE) }
 
     override fun onCreate() {
@@ -131,9 +135,11 @@ class MainActivity : Base2() {
         super.onStop()
         left = SystemClock.elapsedRealtime()
         m.unlocked = false
+        m.front = false
     }
     override fun onStart() {
         super.onStart()
+        m.front = true
         // Paylaşım ve izin pencerelerinden dönüşte yeniden sormamak için kısa bir süre tanınır.
         if (left > 0 && SystemClock.elapsedRealtime() - left > 30_000 && (application as App).prefs.getBoolean("kilit", false)) locked = true
         m.checkAccess()
@@ -145,9 +151,12 @@ private fun Shell(m: Model, locked: Boolean, open: () -> Unit) {
     val dark = when (themeChoice) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
     val act = LocalActivity.current!!
     LaunchedEffect(secureTick) { act.secure() }
-    LaunchedEffect(dark) {
+    // Üstteki sayfa kendi koyu rengiyle geliyorsa saat ve pil simgeleri açık renk olur. Tek yerden belirlenir:
+    // alttaki sayfa bellekten kalkarken üsttekinin rengini bozmasın.
+    val night = dark || !locked && m.access != Access.NONE && when (m.stack.lastOrNull()) { is Page.View, is Page.Edit, is Page.Trim, is Page.Slides -> true; else -> false }
+    LaunchedEffect(night) {
         val f = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        act.window.insetsController?.setSystemBarsAppearance(if (dark) 0 else f, f)
+        act.window.insetsController?.setSystemBarsAppearance(if (night) 0 else f, f)
     }
     val ask = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { m.answered(it.resultCode == Activity.RESULT_OK) }
     DisposableEffect(Unit) { m.ask = { ask.launch(IntentSenderRequest.Builder(it.intentSender).build()) }; onDispose { m.ask = null } }
@@ -156,17 +165,60 @@ private fun Shell(m: Model, locked: Boolean, open: () -> Unit) {
             if (locked) { Locked(tr("Better kilitli", "Better is locked"), open); return@Box }
             if (m.access == Access.NONE) { Welcome(m); return@Box }
             androidx.activity.compose.ReportDrawnWhen { m.ready }
-            Box(covered(m.stack.isNotEmpty())) { Home(m) }
-            // Üstteki ekran: her sayfa kendi yerini alır, geri dönünce ızgara kaldığı yerdedir.
-            for ((i, p) in m.stack.withIndex()) {
-                val top = i == m.stack.lastIndex
-                val under = i == m.stack.lastIndex - 1 && m.stack.last() is Page.View
-                if (top || under) key(i, p) {
-                    val shown = remember { androidx.compose.animation.core.MutableTransitionState(false).apply { targetState = true } }
-                    AnimatedVisibility(shown, enter = fadeIn(tween(150)) + scaleIn(tween(190), 0.96f), exit = ExitTransition.None) { Box(covered(!top)) { Show(m, p) } }
-                }
-            }
+            Pages(m)
             Notes(m)
+        }
+    }
+}
+
+/** Ekrandaki bir katman. Sayfa yığından çıksa da kapanma hareketi bitene kadar çizilir. */
+private class Slot(val page: Page, val n: Int, start: Float) {
+    val x = Animatable(start)
+    var out by mutableStateOf(false)
+    /** Yandan kaymaz, yerinde belirir. */
+    val fades = page is Page.Edit || page is Page.Trim || page is Page.Slides || page is Page.Collage
+    val view = page is Page.View
+}
+
+/** Ana ekran ve üstüne açılan sayfalar: yeni sayfa sağdan gelir, alttaki biraz sola kayar; geri dönünce tersi olur. */
+@Composable
+private fun Pages(m: Model) {
+    val scope = rememberCoroutineScope()
+    val keep = rememberSaveableStateHolder()
+    val slots = remember { mutableStateListOf<Slot>().apply { m.stack.forEachIndexed { i, p -> add(Slot(p, i, 1f)) } } }
+    val now = m.stack.toList()
+    LaunchedEffect(now) {
+        for (p in now) {
+            val old = slots.firstOrNull { it.page === p }
+            val s = old ?: Slot(p, (slots.maxOfOrNull { it.n } ?: -1) + 1, if (p is Page.View) 1f else 0f).also { slots += it }
+            if (old == null && !s.view || s.out) { s.out = false; scope.launch { s.x.animateTo(1f, spring(1f, 380f, .001f)) } }
+        }
+        for (s in slots.toList()) if (!s.out && now.none { it === s.page }) {
+            s.out = true
+            scope.launch {
+                // Görüntüleyici kendi kapanma hareketini bitirip gelir.
+                if (!s.view) s.x.animateTo(0f, spring(1f, 460f, .001f))
+                if (s.out) { slots -= s; keep.removeState(s.n) }
+            }
+        }
+    }
+    val top = slots.lastOrNull { !it.out }
+    // En üstteki, yerine oturmuş ve altını göstermeyen sayfanın altı çizilmez.
+    val floor by remember { derivedStateOf { slots.indexOfLast { !it.out && !it.view && it.x.value == 1f && !it.x.isRunning } } }
+    @Composable fun under(i: Int): Modifier {
+        val above = slots.drop(i + 1).filter { !it.view && !it.fades }
+        return Modifier.graphicsLayer { translationX = -size.width * .24f * (above.maxOfOrNull { it.x.value } ?: 0f) }.drawWithContent { drawContent(); val k = above.maxOfOrNull { it.x.value } ?: 0f; if (k > 0f) drawRect(Color.Black, alpha = .22f * k) }
+    }
+    // Ana ekran hep kalır: ızgara kaldığı yerde durur, önbelleği boşalmaz.
+    Box(Modifier.graphicsLayer { alpha = if (floor >= 0) 0f else 1f }.then(under(-1)).then(covered(top != null))) { Home(m) }
+    for ((i, s) in slots.withIndex()) if (i >= floor) key(s.n) {
+        keep.SaveableStateProvider(s.n) {
+            Box(
+                Modifier.graphicsLayer {
+                    val x = s.x.value
+                    if (s.fades) { alpha = x.coerceIn(0f, 1f); scaleX = .94f + .06f * x; scaleY = scaleX } else if (!s.view) translationX = size.width * (1 - x)
+                }.then(under(i)).then(covered(s !== top)),
+            ) { Show(m, s.page) }
         }
     }
 }
@@ -183,6 +235,7 @@ private fun Show(m: Model, p: Page) = when (p) {
     is Page.Slides -> SlidesPage(m, p)
     is Page.Collage -> CollagePage(m, p.ids)
     Page.Similar -> SimilarPage(m)
+    Page.Stickers -> StickersPage(m)
     Page.Settings -> SettingsPage(m)
     Page.Licenses -> LicensesPage(m)
 }

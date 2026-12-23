@@ -31,6 +31,10 @@ data class InAlbum(val aid: Long, val id: Long, val added: Long)
 @Entity
 data class Cam(@PrimaryKey val id: Long, val stamp: Long, val camera: String, val taken: Long = 0)
 
+/** Kullanıcının yazdığı açıklama ve elle düzelttiği çekim anı (yoksa 0). Dosyaya yazılmaz. */
+@Entity
+data class Own(@PrimaryKey val id: Long, val caption: String = "", val taken: Long = 0)
+
 class Stamp(val id: Long, val stamp: Long, val taken: Long)
 
 /** Benzerlik özeti. */
@@ -44,6 +48,12 @@ interface Shelf {
     @Sql("SELECT * FROM Album ORDER BY made DESC") fun albums(): Flow<List<Album>>
     @Sql("SELECT * FROM InAlbum") fun inside(): Flow<List<InAlbum>>
     @Sql("SELECT * FROM Cam") fun cams(): Flow<List<Cam>>
+    @Sql("SELECT * FROM Own") fun owns(): Flow<List<Own>>
+    @Sql("SELECT * FROM Own WHERE taken != 0") suspend fun dated(): List<Own>
+    @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun ensureOwn(v: List<Own>)
+    @Sql("UPDATE Own SET caption = :c WHERE id IN (:ids)") suspend fun caption(ids: List<Long>, c: String)
+    @Sql("UPDATE Own SET taken = :t WHERE id = :id") suspend fun date(id: Long, t: Long)
+    @Sql("UPDATE OR REPLACE Own SET id = :b WHERE id = :a") suspend fun moveOwn(a: Long, b: Long)
     @Sql("SELECT * FROM Mark") suspend fun allMarks(): List<Mark>
     @Sql("SELECT id, stamp, taken FROM Cam") suspend fun camStamps(): List<Stamp>
     @Sql("SELECT * FROM Print") suspend fun prints(): List<Print>
@@ -74,18 +84,52 @@ interface Shelf {
         val far = Long.MIN_VALUE / 2
         var k = 0L
         val step = m.map { (a, b) -> Triple(a, far + k++, b) }
-        for ((a, t, _) in step) { moveMark(a, t); moveTags(a, t); moveInside(a, t) }
-        for ((_, t, b) in step) { moveMark(t, b); moveTags(t, b); moveInside(t, b) }
+        for ((a, t, _) in step) { moveMark(a, t); moveTags(a, t); moveInside(a, t); moveOwn(a, t) }
+        for ((_, t, b) in step) { moveMark(t, b); moveTags(t, b); moveInside(t, b); moveOwn(t, b) }
         for (n in now) seen(n.id, n.path, n.size, n.taken)
     }
 }
 
-@Database(entities = [Mark::class, Tag::class, Album::class, InAlbum::class, Cam::class, Print::class], version = 1, exportSchema = false)
+@Database(entities = [Mark::class, Tag::class, Album::class, InAlbum::class, Cam::class, Print::class, Own::class], version = 2, exportSchema = false)
 abstract class Base : RoomDatabase() {
     abstract fun shelf(): Shelf
 }
 
-fun base(c: Context) = Room.databaseBuilder(c, Base::class.java, "better.db").build()
+/** 1.1: açıklama ve tarih düzeltmesi. Eski tablolar olduğu gibi kalır. */
+private val TO2 = object : androidx.room.migration.Migration(1, 2) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) =
+        db.execSQL("CREATE TABLE IF NOT EXISTS `Own` (`id` INTEGER NOT NULL, `caption` TEXT NOT NULL, `taken` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+}
+
+fun base(c: Context) = Room.databaseBuilder(c, Base::class.java, "better.db").addMigrations(TO2).build()
+
+// ---- Görüntüden çıkarılanlar ----
+
+/** Görüntüden çıkarılanlar. `things`: "|" ile ayrılmış öbek anahtarları. `stamp` değişince yeniden çıkarılır. */
+@Entity
+data class Seen(@PrimaryKey val id: Long, val stamp: Long, val things: String, val words: String, val place: String, val flags: Int)
+
+class SeenStamp(val id: Long, val stamp: Long)
+
+@Dao
+interface Glass {
+    @Sql("SELECT * FROM Seen") fun all(): Flow<List<Seen>>
+    @Sql("SELECT id, stamp FROM Seen") suspend fun stamps(): List<SeenStamp>
+    @Upsert suspend fun put(v: List<Seen>)
+    @Sql("DELETE FROM Seen WHERE id IN (:ids)") suspend fun drop(ids: List<Long>)
+    @Sql("DELETE FROM Seen") suspend fun clear()
+}
+
+/**
+ * Ayrı dosyada durur: fotoğraflardan okunan yazılar Android'in bulut yedeğine girmemeli. Silinse de fotoğraflardan yeniden çıkarılır,
+ * bu yüzden eski bir sürümü taşımak yerine yeniden kurulur.
+ */
+@Database(entities = [Seen::class], version = 1, exportSchema = false)
+abstract class Insight : RoomDatabase() {
+    abstract fun glass(): Glass
+}
+
+fun insight(c: Context) = Room.databaseBuilder(c, Insight::class.java, "icerik.db").fallbackToDestructiveMigration(true).build()
 
 /** SQLite tek sorguda sınırlı sayıda değer alır; büyük seçimler parçalanır. */
 suspend fun List<Long>.inParts(f: suspend (List<Long>) -> Unit) { for (p in chunked(500)) f(p) }

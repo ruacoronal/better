@@ -146,8 +146,16 @@ fun AlbumsTab(m: Model) {
             Card {
                 val end: @Composable RowScope.(Int) -> Unit = { T(it.toString(), 15.sp, color = Skin.now.dim); Icon(Ic.caretRight, 16.dp, Skin.now.dim) }
                 Line(tr("Favoriler", "Favourites"), icon = Ic.heart, end = { end(fav.size) }) { m.go(Page.Grid(Src.Fav)) }
-                for ((k, i) in listOf(Kind.VIDEO to Ic.videoCamera, Kind.SCREENSHOT to Ic.deviceMobile, Kind.GIF to Ic.gif, Kind.PANO to Ic.panorama, Kind.RAW to Ic.aperture)) {
-                    val n = remember(m.rev) { m.shown.count { it.isKind(k) } }
+                Line(tr("Son eklenenler", "Recently added"), icon = Ic.plus) { m.go(Page.Grid(Src.Added)) }
+                if (m.viewed.isNotEmpty()) Line(tr("Son bakılanlar", "Recently viewed"), icon = Ic.eyes) { m.go(Page.Grid(Src.Viewed)) }
+                val ne = remember(m.rev) { m.shown.count { it.edited } }
+                if (ne > 0) Line(tr("Düzenlenenler", "Edited"), icon = Ic.slidersHorizontal, end = { end(ne) }) { m.go(Page.Grid(Src.Edited)) }
+                for ((k, i) in listOf(
+                    Kind.VIDEO to Ic.videoCamera, Kind.SELFIE to Ic.userFocus, Kind.MOTION to Ic.live, Kind.SLOW to Ic.timer, Kind.SCREENSHOT to Ic.deviceMobile, Kind.RECORDING to Ic.record, Kind.GIF to Ic.gif,
+                    Kind.PANO to Ic.panorama, Kind.RAW to Ic.aperture, Kind.TEXT to Ic.textT, Kind.RECEIPT to Ic.receipt, Kind.CODE to Ic.qrCode,
+                )) {
+                    val x = m.extras
+                    val n = remember(m.shown, x) { m.shown.count { it.isKind(k, x[it.id] ?: NONE) } }
                     if (n > 0) Line(kindName(k), icon = i, end = { end(n) }) { m.go(Page.Grid(Src.Of(k))) }
                 }
                 Line(tr("Gizli", "Hidden"), icon = Ic.eyeSlash, end = { Icon(if (m.unlocked) Ic.lockOpen else Ic.lock, 18.dp, Skin.now.dim) }) { m.go(Page.Grid(Src.Hidden)) }
@@ -158,6 +166,28 @@ fun AlbumsTab(m: Model) {
             item(span = span) { Head(tr("Albümlerim", "My albums")) }
             items(mine, { "a" + it.first.aid }) { (a, v) -> Cover(a.name, v.size, v.firstOrNull(), Ic.imageSquare) { m.go(Page.Grid(Src.Mine(a.aid))) } }
         }
+        @Composable fun shelf(title: String, v: List<Triple<String, String, Shot>>, go: (Int) -> Unit) = Column {
+            Head(title)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                itemsIndexed(v) { i, (n, sub, s) ->
+                    Box(Modifier.size(164.dp, 196.dp).press("$n, $sub") { go(i) }.clip(RoundedCornerShape(22.dp)).background(Skin.now.fill)) {
+                        AsyncImage(s.thumb.copy(px = 512), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xB3000000)))).padding(14.dp, 12.dp)) {
+                            T(n, 16.sp, 700, Color.White, max = 2)
+                            T(sub, 12.sp, 500, Color(0xE6FFFFFF), max = 1)
+                        }
+                    }
+                }
+            }
+        }
+        val many = { n: Int -> trn(n, "%d öğe", "%d item", "%d items") }
+        if (m.events.isNotEmpty()) item(span = span) {
+            val v = m.events.take(30)
+            val names = v.map { e -> (if (e.place.isNotEmpty()) placeName(e.place, turkish) else if (e.from == e.to) dayText(e.from) else spanText(e.from, e.to)) to (if (e.place.isNotEmpty()) spanText(e.from, e.to) else many(e.shots.size)) }
+            shelf(tr("Etkinlikler", "Events"), v.mapIndexed { i, e -> Triple(names[i].first, names[i].second, e.cover) }) { i -> m.go(Page.Grid(Src.Set(names[i].first, v[i].shots.map { it.id }))) }
+        }
+        if (m.places.isNotEmpty()) item(span = span) { val v = m.places.take(40); shelf(tr("Yerler", "Places"), v.map { Triple(placeName(it.first, turkish), many(it.second), it.third) }) { m.go(Page.Grid(Src.At(v[it].first))) } }
+        if (m.things.isNotEmpty()) item(span = span) { val v = m.things.take(40); shelf(tr("İçinde ne var", "What's in them"), v.map { Triple(thingName(it.first, turkish), many(it.second), it.third) }) { m.go(Page.Grid(Src.Thing(v[it].first))) } }
         item(span = span) { Head(tr("Telefondaki klasörler", "Folders on this phone")) }
         items(m.folders, { "f" + it.bucket }) { f -> Cover(f.name, f.count, f.cover, Ic.folder) { m.go(Page.Grid(Src.Folder(f.bucket, f.name))) } }
     }
@@ -186,7 +216,7 @@ fun SearchTab(m: Model) {
     Column(Modifier.fillMaxSize()) {
         if (!m.picking) Column(Modifier.padding(top = pad.calculateTopPadding()).padding(horizontal = 16.dp)) {
             T(tr("Ara", "Search"), 30.sp, 700, modifier = Modifier.padding(top = 8.dp, bottom = 10.dp).semantics { heading() })
-            Field(m.search, tr("Yer, tarih, etiket, kamera…", "Folder, date, tag, camera…"), Modifier.fillMaxWidth(), Ic.magnifyingGlass, go = { key?.hide() }) { m.search = it }
+            Field(m.search, tr("Köpek, plaj, İzmir, fişteki yazı…", "Dog, beach, Izmir, text in a photo…"), Modifier.fillMaxWidth(), Ic.magnifyingGlass, go = { key?.hide() }) { m.search = it }
         }
         val l = v
         if (l == null || m.search.isBlank()) Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = pad.calculateBottomPadding())) {
@@ -195,6 +225,19 @@ fun SearchTab(m: Model) {
                 Head(title)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { for (x in c) Pill(x) { m.search = x.let { if (title == TAGS()) "etiket:" + (if (' ' in it) "\"$it\"" else it) else it } } }
             }
+            @Composable fun faces(title: String, v: List<Triple<String, Int, Shot>>, name: (String) -> String) {
+                if (v.isEmpty()) return
+                Head(title)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) { items(v.take(24), { it.first }) { (k, _, s) ->
+                    Column(Modifier.width(92.dp).press(name(k)) { m.search = name(k) }, horizontalAlignment = Alignment.CenterHorizontally) {
+                        AsyncImage(s.thumb, null, Modifier.size(92.dp).clip(RoundedCornerShape(20.dp)).background(Skin.now.fill), contentScale = ContentScale.Crop)
+                        T(name(k), 13.sp, 600, modifier = Modifier.padding(top = 5.dp), max = 1)
+                    }
+                } }
+            }
+            if (m.unseen > 0) T(trn(m.unseen, "Fotoğraflarınız telefonunuzda tanınıyor: %d öğe kaldı", "Recognising your photos on this phone: %d item left", "Recognising your photos on this phone: %d items left"), 13.sp, 500, Skin.now.dim, Modifier.padding(start = 4.dp, top = 12.dp))
+            faces(tr("İçerik", "Content"), m.things) { thingName(it, turkish) }
+            faces(tr("Yer", "Places"), m.places) { placeName(it, turkish) }
             val months = remember(m.rev, turkish) { m.shown.map { YearMonth.from(it.day) }.distinct().take(8).map { dayText(it.atDay(1), Group.MONTH) } }
             chips(tr("Tarih", "Date"), listOf(tr("bu hafta", "this week"), tr("geçen ay", "last month"), tr("geçen yıl", "last year")) + months)
             chips(tr("Tür", "Type"), listOf(tr("video", "video"), tr("ekran görüntüsü", "screenshot"), "gif", "panorama", tr("favori", "favourite").let { if (turkish) it else "favorites" }, tr("boyut:100mb", "size:100mb"), tr("puan:4", "rating:4")))
@@ -208,6 +251,10 @@ fun SearchTab(m: Model) {
             Grid(m, Src.Found(m.search), l, PaddingValues(top = if (m.picking) pad.calculateTopPadding() + 68.dp else 0.dp, bottom = pad.calculateBottomPadding()))
         }
     }
+}
+private fun spanText(a: java.time.LocalDate, b: java.time.LocalDate): String {
+    fun f(p: String, d: java.time.LocalDate) = d.format(java.time.format.DateTimeFormatter.ofPattern(p, lang))
+    return if (a == b) f("d MMMM yyyy", a) else if (a.year == b.year && a.month == b.month) (if (turkish) "${a.dayOfMonth}–${b.dayOfMonth} " + f("MMMM yyyy", b) else f("MMMM", a) + " ${a.dayOfMonth}–${b.dayOfMonth}, ${b.year}") else f("d MMM", a) + " – " + f("d MMM yyyy", b)
 }
 private fun TAGS() = tr("Etiketler", "Tags")
 
@@ -240,6 +287,7 @@ fun ToolsTab(m: Model) {
             }
         }
         Card {
+            Line(tr("Stickerlarım", "My stickers"), tr("Fotoğraftaki nesneye basılı tutarak yapılır", "Press and hold an object in a photo to make one"), Ic.sticker) { m.go(Page.Stickers) }
             Line(tr("Benzer fotoğraflar", "Similar photos"), tr("Aynı ve peş peşe çekilmiş kareleri bulur, en iyisini önerir", "Finds duplicates and bursts, and suggests the best one"), Ic.copy) { m.go(Page.Similar) }
             Line(tr("En çok yer kaplayanlar", "Largest files"), tr("Büyükten küçüğe ilk 200 dosya", "The 200 largest files"), Ic.hardDrives) { m.go(Page.Grid(Src.Big)) }
             Line(tr("Çöp kutusu", "Bin"), trn(m.trash.size, "%d öğe", "%d item", "%d items") + " · " + sizeText(m.trash.sumOf { it.size }, lang), Ic.trash) { m.go(Page.Grid(Src.Trash)) }
@@ -357,8 +405,15 @@ fun SettingsPage(m: Model) = Screen(tr("Ayarlar", "Settings"), { m.back() }) { p
             flag("sessiz", false, tr("Sessiz başlat", "Start muted"), null, Ic.speakerSlash)
             flag("tekrar", false, tr("Videoyu tekrarla", "Loop videos"), null, Ic.repeat)
         }
+        Head(tr("Tanıma", "Recognition"))
+        Card {
+            var on by remember { mutableStateOf(m.prefs.getBoolean("tani", true)) }
+            Toggle(tr("Nesneleri ve yazıları tanı", "Recognise objects and text"), if (m.unseen > 0) trn(m.unseen, "%d öğe kaldı", "%d item left", "%d items left") else tr("Arama ve koleksiyonlar için; telefonunuzda yapılır", "For search and collections; done on your phone"), Ic.scan, on) { on = it; m.setLook(it) }
+            flag("cikartmakenar", true, tr("Stickerlara beyaz kenar", "White outline on stickers"), null, Ic.sticker)
+        }
         Head(tr("Gizlilik", "Privacy"))
         Card {
+            if (m.viewed.isNotEmpty()) Line(tr("Son bakılanları temizle", "Clear recently viewed"), icon = Ic.eyes) { m.forgetViewed() }
             flag("kilit", false, tr("Better'ı kilitle", "Lock Better"), tr("Açılırken parmak izi ya da ekran kilidi ister", "Ask for fingerprint or screen lock when opening"), Ic.fingerprint) { secureChanged() }
             flag("bilgisiz", false, tr("Son uygulamalarda gizle", "Hide in recent apps"), tr("Ekran görüntüsü alınması da engellenir", "Also blocks screenshots of Better"), Ic.eyeSlash) { secureChanged() }
             Line(tr("İnternet izni yok", "No internet permission"), tr("Better internete bağlanamaz; fotoğraflarınız bu uygulamayla telefondan çıkmaz.", "Better cannot connect to the internet, so it cannot upload your photos."), Ic.wifiSlash)
@@ -382,6 +437,7 @@ fun SettingsPage(m: Model) = Screen(tr("Ayarlar", "Settings"), { m.back() }) { p
 fun LicensesPage(m: Model) = Screen(tr("Lisanslar", "Licences"), { m.back() }) { pad ->
     BackHandler { m.back() }
     val c = LocalContext.current
-    val t = remember { c.resources.openRawResource(R.raw.lisanslar).use { it.readBytes().decodeToString() } }
-    LazyColumn(contentPadding = pad.plus(16.dp)) { items(t.split("\n\n")) { T(it, 13.sp, modifier = Modifier.padding(vertical = 6.dp)) } }
+    // Tanıma kitaplıklarının bildirimleri birkaç MB'tır; ekran beklemesin diye arkada okunur.
+    val t by produceState(emptyList<String>()) { value = withContext(Dispatchers.IO) { listOf(R.raw.lisanslar, R.raw.ucuncu).flatMap { r -> c.resources.openRawResource(r).use { it.readBytes().decodeToString() }.split("\n\n") } } }
+    LazyColumn(contentPadding = pad.plus(16.dp)) { items(t) { T(it, 13.sp, modifier = Modifier.padding(vertical = 6.dp)) } }
 }

@@ -80,12 +80,13 @@ class Zoom {
  * Uzaktayken aşağı çekmek görüntüleyiciyi kapatır.
  */
 @Composable
-fun Zoomable(z: Zoom, w: Int, h: Int, tap: () -> Unit, twice: ((Offset) -> Boolean)? = null, dismiss: ((Float, Boolean) -> Unit)? = null, content: @Composable BoxScope.() -> Unit) {
+fun Zoomable(z: Zoom, w: Int, h: Int, tap: () -> Unit, twice: ((Offset) -> Boolean)? = null, dismiss: ((Offset, Boolean) -> Unit)? = null, hold: ((Offset) -> Unit)? = null, content: @Composable BoxScope.() -> Unit) {
     val scope = rememberCoroutineScope()
     val dens = LocalDensity.current
     val onTap by rememberUpdatedState(tap)
     val onTwice by rememberUpdatedState(twice)
     val onDismiss by rememberUpdatedState(dismiss)
+    val onHold by rememberUpdatedState(hold)
     BoxWithConstraints(Modifier.fillMaxSize(), Alignment.Center) {
         val box = with(dens) { Size(maxWidth.toPx(), maxHeight.toPx()) }
         val ar = if (w > 0 && h > 0) w.toFloat() / h else 1f
@@ -99,7 +100,12 @@ fun Zoomable(z: Zoom, w: Int, h: Int, tap: () -> Unit, twice: ((Offset) -> Boole
         Box(
             Modifier.fillMaxSize()
                 .pointerInput(Unit) {
-                    detectTapGestures(onDoubleTap = { p ->
+                    detectTapGestures(onLongPress = { p ->
+                        // Ekrandaki noktadan görüntünün 0..1 oranına.
+                        val q = (p - Offset(size.width / 2f, size.height / 2f) - z.at.value) / z.k.value
+                        val r = Offset(q.x / z.fit.width + .5f, q.y / z.fit.height + .5f)
+                        if (r.x in 0f..1f && r.y in 0f..1f) onHold?.invoke(r)
+                    }, onDoubleTap = { p ->
                         if (onTwice?.invoke(p) == true) return@detectTapGestures
                         val c = p - Offset(size.width / 2f, size.height / 2f)
                         scope.launch {
@@ -119,7 +125,7 @@ fun Zoomable(z: Zoom, w: Int, h: Int, tap: () -> Unit, twice: ((Offset) -> Boole
                         val v = VelocityTracker()
                         var mode = 0 // 0 belirsiz, 1 yakınlaştırma/kaydırma, 2 kapatma, 3 sayfaya bırakıldı
                         var total = Offset.Zero
-                        var slide = 0f
+                        var slide = Offset.Zero
                         do {
                             val e = awaitPointerEvent()
                             val n = e.changes.count { it.pressed }
@@ -146,7 +152,7 @@ fun Zoomable(z: Zoom, w: Int, h: Int, tap: () -> Unit, twice: ((Offset) -> Boole
                                     if (n == 1) e.changes.firstOrNull { it.pressed }?.let { v.addPosition(it.uptimeMillis, it.position) } else v.resetTracking()
                                     e.changes.forEach { if (it.positionChange() != Offset.Zero) it.consume() }
                                 }
-                                2 -> { slide = max(0f, slide + pan.y); onDismiss?.invoke(slide, false); e.changes.forEach { it.consume() } }
+                                2 -> { slide = Offset(slide.x + pan.x, max(0f, slide.y + pan.y)); onDismiss?.invoke(slide, false); e.changes.forEach { it.consume() } }
                             }
                         } while (true)
                         if (mode == 1) {

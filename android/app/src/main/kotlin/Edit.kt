@@ -53,7 +53,7 @@ private val COLORS = listOf(0xFFFF3B30, 0xFFFF9500, 0xFFFFD60A, 0xFF34C759, 0xFF
 @Composable
 fun EditPage(m: Model, id: Long) {
     val s = m.find(id)
-    if (s == null) { LaunchedEffect(Unit) { m.back() }; return }
+    if (s == null) { LaunchedEffect(Unit) { m.stack.lastOrNull { it is Page.Edit && it.id == id }?.let(m::drop) }; return }
     Editor(m, remember(id) { EditSrc(s.uri, s.name, s.dir, s.mime, s.taken) }) { m.back() }
 }
 
@@ -98,7 +98,7 @@ fun Editor(m: Model, src: EditSrc, close: () -> Unit) {
     val tools: @Composable () -> Unit = {
         Box(Modifier.fillMaxWidth().heightIn(min = 158.dp), Alignment.BottomCenter) {
             when (tab) {
-                0 -> Adjust(q, { q = it }) { commit(q) }
+                0 -> Adjust(q, raw, { q = it }) { commit(q) }
                 1 -> Filters(q, raw, { q = it }) { commit(it) }
                 2 -> Crop(q, raw, { q = it }) { commit(it) }
                 else -> InkBar(q) { commit(it) }
@@ -130,7 +130,7 @@ fun Editor(m: Model, src: EditSrc, close: () -> Unit) {
 }
 
 @Composable
-private fun Adjust(q: Recipe, live: (Recipe) -> Unit, done: () -> Unit) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
+private fun Adjust(q: Recipe, raw: Bitmap?, live: (Recipe) -> Unit, done: () -> Unit) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
     var i by remember { mutableIntStateOf(0) }
     val d = DIALS[i]
     val v = d.get(q.look)
@@ -140,6 +140,13 @@ private fun Adjust(q: Recipe, live: (Recipe) -> Unit, done: () -> Unit) = Column
         IconBtn(Ic.arrowCounterClockwise, tr("Bu ayarı sıfırla", "Reset this setting"), on = v != 0, size = 20.dp) { live(q.copy(look = d.set(q.look, 0))); done() }
     }
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+        Tool(Ic.magicWand, tr("Otomatik", "Auto"), if (raw == null) Skin.now.dim else Color(0xFFFFD60A)) {
+            val b = raw ?: return@Tool
+            val s = Bitmap.createScaledBitmap(b, 160, 160, true)
+            val a = autoLook(IntArray(160 * 160).also { s.getPixels(it, 0, 160, 0, 0, 160, 160) })
+            // İkinci dokunuş öneriyi geri alır.
+            live(q.copy(look = if (q.look == a) Look() else a)); done()
+        }
         for ((n, x) in DIALS.withIndex()) Tool(x.icon, tr(x.tr, x.en), if (n == i) Skin.now.accent else if (x.get(q.look) != 0) Color.White else Skin.now.dim, n == i, chosen = n == i) { i = n }
     }
 }
@@ -279,10 +286,23 @@ private var chosen by mutableIntStateOf(-1)
 
 @Composable
 private fun InkBar(q: Recipe, done: (Recipe) -> Unit) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    val c = LocalContext.current
+    var pick by remember { mutableStateOf(false) }
+    if (pick) Sheet({ pick = false }) {
+        val v = remember { stickers(c) }
+        T(tr("Sticker ekle", "Add sticker"), 20.sp, 700, modifier = Modifier.padding(bottom = 10.dp))
+        if (v.isEmpty()) T(tr("Henüz sticker yok. Bir fotoğrafta nesnenin üstüne basılı tutarak yapabilirsiniz.", "No stickers yet. Press and hold an object in a photo to make one."), 15.sp, color = Skin.now.dim)
+        else Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(10.dp)) {
+            for (f in v) coil3.compose.AsyncImage(f, null, Modifier.size(96.dp).press(tr("Sticker", "Sticker")) { pick = false; pen = null; chosen = q.inks.size; done(q.copy(inks = q.inks + Ink(Pen.STICKER, listOf((q.geo.l + q.geo.r) / 2 to (q.geo.t + q.geo.b) / 2), 0, .014f, q.geo.copy(l = 0f, t = 0f, r = 1f, b = 1f), f.path))) })
+        }
+    }
     LaunchedEffect(q.inks.size) { if (chosen >= q.inks.size) chosen = -1 }
     if (pen == null) Row(Modifier.height(52.dp), verticalAlignment = Alignment.CenterVertically) {
         if (chosen < 0) T(tr("Bir işarete dokunup sürükleyin", "Tap a mark, then drag it"), 14.sp, color = Skin.now.dim)
-        else Pill(tr("İşareti sil", "Delete mark"), icon = Ic.trash, danger = true) { done(q.copy(inks = q.inks.filterIndexed { i, _ -> i != chosen })); chosen = -1 }
+        else q.inks.getOrNull(chosen)?.takeIf { it.pen == Pen.STICKER || it.pen == Pen.TEXT }?.let { i ->
+            Bar(i.width, 0.004f..0.036f, tr("Boyut", "Size"), "${(i.width * 1000).toInt()}", Modifier.width(150.dp)) { w -> done(q.copy(inks = q.inks.mapIndexed { n, x -> if (n == chosen) x.copy(width = w) else x })) }
+        }
+        if (chosen >= 0) Pill(tr("İşareti sil", "Delete mark"), icon = Ic.trash, danger = true) { done(q.copy(inks = q.inks.filterIndexed { i, _ -> i != chosen })); chosen = -1 }
     }
     else if (pen == Pen.PIXEL) T(tr("Gizlenecek alanı parmağınızla çizin. Kaydedilen kopyada altı geri getirilemez.", "Drag over the area to hide. It cannot be recovered from the saved copy."), 13.sp, color = Skin.now.dim, modifier = Modifier.padding(horizontal = 24.dp).heightIn(min = 52.dp), align = androidx.compose.ui.text.style.TextAlign.Center)
     else Row(Modifier.padding(horizontal = 12.dp).height(52.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -295,6 +315,7 @@ private fun InkBar(q: Recipe, done: (Recipe) -> Unit) = Column(horizontalAlignme
         if (pen != Pen.COVER) Bar(thick, 0.004f..0.03f, tr("Kalınlık", "Thickness"), "${(thick * 1000).toInt()}", Modifier.width(110.dp)) { thick = it }
     }
     Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+        Tool(Ic.sticker, tr("Sticker", "Sticker"), Skin.now.dim) { pick = true }
         for ((p, i, n) in listOf(
             Triple(null, Ic.arrowsHorizontal, tr("Taşı", "Move")), Triple(Pen.PEN, Ic.pen, tr("Kalem", "Pen")), Triple(Pen.HIGH, Ic.highlighterCircle, tr("Vurgula", "Highlight")), Triple(Pen.ARROW, Ic.arrowUpRight, tr("Ok", "Arrow")),
             Triple(Pen.BOX, Ic.rectangle, tr("Kutu", "Box")), Triple(Pen.OVAL, Ic.circle, tr("Daire", "Oval")), Triple(Pen.TEXT, Ic.textT, tr("Yazı", "Text")), Triple(Pen.PIXEL, Ic.checkerboard, tr("Gizle", "Hide")), Triple(Pen.COVER, Ic.square, tr("Kapat", "Cover")),
